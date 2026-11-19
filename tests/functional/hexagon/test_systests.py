@@ -92,6 +92,10 @@ class SysTestsStandaloneTests(QemuSystemTest):
         exception at the allocframe packet."""
         self.run_exit_zero("framelimit")
 
+    def test_mmu_cacheops(self):
+        """Cache operations raise TLB miss and privilege exceptions."""
+        self.run_exit_zero("mmu_cacheops")
+
     def test_llsc_on_excp(self):
         """An exception between a load-locked and the store-conditional
         clears the reservation."""
