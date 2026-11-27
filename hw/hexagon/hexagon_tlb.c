@@ -309,8 +309,18 @@ uint64_t hexagon_tlb_read(HexagonTLBState *tlb, uint32_t index)
     return tlb->entries[index];
 }
 
+bool hexagon_tlb_entry_range(uint64_t entry, uint64_t *start, uint64_t *size)
+{
+    if (!GET_PTE_V(entry)) {
+        return false;
+    }
+    *size = hex_tlb_page_size_bytes(entry);
+    *start = ROUND_DOWN(hex_tlb_virt_addr(entry), *size);
+    return true;
+}
+
 uint64_t hexagon_tlb_write(HexagonTLBState *tlb, uint32_t index,
-                           uint64_t value)
+                           uint64_t value, uint32_t *cached_cpus)
 {
     uint64_t old;
 
@@ -318,13 +328,17 @@ uint64_t hexagon_tlb_write(HexagonTLBState *tlb, uint32_t index,
     QEMU_LOCK_GUARD(&tlb->lock);
     old = tlb->entries[index];
     tlb->entries[index] = value;
+    *cached_cpus = tlb->cached_cpus[index];
+    tlb->cached_cpus[index] = 0;
     return old;
 }
 
-uint32_t hexagon_tlb_invalidate_asid(HexagonTLBState *tlb, uint32_t asid)
+uint32_t hexagon_tlb_invalidate_asid(HexagonTLBState *tlb, uint32_t asid,
+                                     uint32_t *cached_cpus)
 {
     uint32_t invalidated = 0;
 
+    *cached_cpus = 0;
     QEMU_LOCK_GUARD(&tlb->lock);
     for (uint32_t i = 0; i < tlb->num_entries; i++) {
         uint64_t entry = tlb->entries[i];
@@ -334,13 +348,15 @@ uint32_t hexagon_tlb_invalidate_asid(HexagonTLBState *tlb, uint32_t asid)
             continue;
         }
         tlb->entries[i] = deposit64(entry, 63, 1, 0);
+        *cached_cpus |= tlb->cached_cpus[i];
+        tlb->cached_cpus[i] = 0;
         invalidated++;
     }
 
     return invalidated;
 }
 
-bool hexagon_tlb_find_match(HexagonTLBState *tlb, uint32_t asid,
+bool hexagon_tlb_find_match(HexagonTLBState *tlb, uint32_t cpu, uint32_t asid,
                             uint32_t VA, MMUAccessType access_type,
                             hwaddr *PA, int *prot, uint64_t *size,
                             int32_t *excp, int *cause_code, int mmu_idx)
@@ -355,6 +371,8 @@ bool hexagon_tlb_find_match(HexagonTLBState *tlb, uint32_t asid,
     for (uint32_t i = 0; i < tlb->num_entries; i++) {
         if (hex_tlb_entry_match(tlb->entries[i], asid, VA, access_type,
                                 PA, prot, size, excp, cause_code, mmu_idx)) {
+            /* The caller may now cache a translation from this entry. */
+            tlb->cached_cpus[i] |= 1u << cpu;
             if (*excp == 0) {
                 for (i++; i < tlb->num_entries; i++) {
                     if (hex_tlb_entry_match_noperm(tlb->entries[i], asid,
@@ -465,6 +483,7 @@ static void hexagon_tlb_realize(DeviceState *dev, Error **errp)
         return;
     }
     s->entries = g_new0(uint64_t, s->num_entries);
+    s->cached_cpus = g_new0(uint32_t, s->num_entries);
 }
 
 static void hexagon_tlb_unrealize(DeviceState *dev)
@@ -472,6 +491,8 @@ static void hexagon_tlb_unrealize(DeviceState *dev)
     HexagonTLBState *s = HEXAGON_TLB(dev);
     g_free(s->entries);
     s->entries = NULL;
+    g_free(s->cached_cpus);
+    s->cached_cpus = NULL;
 }
 
 static void hexagon_tlb_reset_hold(Object *obj, ResetType type)
@@ -481,6 +502,7 @@ static void hexagon_tlb_reset_hold(Object *obj, ResetType type)
     QEMU_LOCK_GUARD(&s->lock);
     if (s->entries) {
         memset(s->entries, 0, sizeof(uint64_t) * s->num_entries);
+        memset(s->cached_cpus, 0, sizeof(uint32_t) * s->num_entries);
     }
 }
 

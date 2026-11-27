@@ -23,16 +23,26 @@ struct HexagonTLBState {
 
     uint32_t num_entries;
     uint64_t *entries;
+    /*
+     * Per entry, the set of vCPUs that may hold a QEMU soft-TLB translation
+     * derived from it.  A vCPU is added when it translates through the entry
+     * and the whole set is dropped when the entry is replaced, so the
+     * replacement only has to flush the vCPUs that could have used it.
+     */
+    uint32_t *cached_cpus;
     QemuMutex lock;
 };
 
 uint64_t hexagon_tlb_read(HexagonTLBState *tlb, uint32_t index);
+/* The virtual range mapped by a valid entry; false if it is not valid. */
+bool hexagon_tlb_entry_range(uint64_t entry, uint64_t *start, uint64_t *size);
 uint64_t hexagon_tlb_write(HexagonTLBState *tlb, uint32_t index,
-                           uint64_t value);
+                           uint64_t value, uint32_t *cached_cpus);
 
-uint32_t hexagon_tlb_invalidate_asid(HexagonTLBState *tlb, uint32_t asid);
+uint32_t hexagon_tlb_invalidate_asid(HexagonTLBState *tlb, uint32_t asid,
+                                     uint32_t *cached_cpus);
 
-bool hexagon_tlb_find_match(HexagonTLBState *tlb, uint32_t asid,
+bool hexagon_tlb_find_match(HexagonTLBState *tlb, uint32_t cpu, uint32_t asid,
                             uint32_t VA, MMUAccessType access_type,
                             hwaddr *PA, int *prot, uint64_t *size,
                             int32_t *excp, int *cause_code, int mmu_idx);
