@@ -29,17 +29,29 @@ static inline void hex_log_tlbw(uint32_t index, uint64_t entry)
                   index, entry);
 }
 
+static void hex_tlb_flush_range_work(CPUState *cs, run_on_cpu_data data)
+{
+    /* The range is aligned to its size, which leaves the low bits free. */
+    uint32_t start = data.host_int & ~0xfffu;
+    unsigned order = data.host_int & 0xfff;
+
+    tlb_flush_range_by_mmuidx(cs, start, 1ull << order, MMU_IDX_ALL,
+                              TARGET_LONG_BITS);
+}
+
 /*
  * Drop the QEMU soft-TLB translations derived from a JTLB entry that has
  * just been replaced or invalidated.  @cached is the set of vCPUs that could
  * hold one.  @len == 0 flushes everything.
  *
- * A flush that has to reach other vCPUs is synchronous, which stops every
- * vCPU.  Avoid that when this vCPU is the only one that can have used the
- * entry.
+ * An entry evicted by a new valid one (a TLB fill) still matches the guest's
+ * page tables, so other vCPUs only have to forget it soon: queue the flush on
+ * each of them.  An invalidation has to be visible everywhere before the
+ * invalidating thread goes on, which stops every vCPU; avoid it when this
+ * vCPU is the only one that can have used the entry.
  */
 static void hex_tlb_flush_cached(CPUHexagonState *env, uint32_t cached,
-                                 uint64_t start, uint64_t len)
+                                 uint64_t start, uint64_t len, bool evict)
 {
     CPUState *cs = env_cpu(env);
     uint32_t others = cached & ~(1u << env->threadId);
@@ -47,12 +59,25 @@ static void hex_tlb_flush_cached(CPUHexagonState *env, uint32_t cached,
     if (!cached) {
         return;
     }
-    if (!others) {
-        if (len) {
+    if (len) {
+        if (cached & (1u << env->threadId)) {
             tlb_flush_range_by_mmuidx(cs, start, len, MMU_IDX_ALL,
                                       TARGET_LONG_BITS);
-        } else {
-            tlb_flush_by_mmuidx(cs, MMU_IDX_ALL);
+        }
+    } else if (cached & (1u << env->threadId)) {
+        tlb_flush_by_mmuidx(cs, MMU_IDX_ALL);
+    }
+    if (!others) {
+        return;
+    }
+    if (evict && len) {
+        CPUState *c;
+
+        CPU_FOREACH(c) {
+            if (others & (1u << HEXAGON_CPU(c)->env.threadId)) {
+                async_run_on_cpu(c, hex_tlb_flush_range_work,
+                                 RUN_ON_CPU_HOST_INT(start | ctz64(len)));
+            }
         }
     } else if (len) {
         tlb_flush_range_by_mmuidx_all_cpus_synced(cs, start, len, MMU_IDX_ALL,
@@ -72,7 +97,13 @@ void hex_tlbw(CPUHexagonState *env, uint32_t index, uint64_t value)
 
     if (hexagon_cpu_mmu_enabled(env) &&
         hexagon_tlb_entry_range(old_entry, &start, &len)) {
-        hex_tlb_flush_cached(env, cached, start, len);
+        uint64_t new_start, new_len;
+        /* A fill that maps something else only evicts the old entry. */
+        bool evict = hexagon_tlb_entry_range(value, &new_start, &new_len) &&
+                     (new_start + new_len <= start ||
+                      start + len <= new_start);
+
+        hex_tlb_flush_cached(env, cached, start, len, evict);
     }
     hex_log_tlbw(myidx, value);
 }
@@ -87,7 +118,7 @@ void hex_tlb_invalidate_asid(CPUHexagonState *env, uint32_t asid)
                   "tlbinvasid: asid 0x%02" PRIx32 ", %" PRIu32 " entries\n",
                   asid, invalidated);
     if (invalidated && hexagon_cpu_mmu_enabled(env)) {
-        hex_tlb_flush_cached(env, cached, 0, 0);
+        hex_tlb_flush_cached(env, cached, 0, 0, false);
     }
 }
 
