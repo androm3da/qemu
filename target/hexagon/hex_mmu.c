@@ -29,19 +29,50 @@ static inline void hex_log_tlbw(uint32_t index, uint64_t entry)
                   index, entry);
 }
 
-static void hex_tlb_flush_all(CPUState *cs)
+/*
+ * Drop the QEMU soft-TLB translations derived from a JTLB entry that has
+ * just been replaced or invalidated.  @cached is the set of vCPUs that could
+ * hold one.  @len == 0 flushes everything.
+ *
+ * A flush that has to reach other vCPUs is synchronous, which stops every
+ * vCPU.  Avoid that when this vCPU is the only one that can have used the
+ * entry.
+ */
+static void hex_tlb_flush_cached(CPUHexagonState *env, uint32_t cached,
+                                 uint64_t start, uint64_t len)
 {
-    tlb_flush_by_mmuidx_all_cpus_synced(cs, MMU_IDX_ALL);
+    CPUState *cs = env_cpu(env);
+    uint32_t others = cached & ~(1u << env->threadId);
+
+    if (!cached) {
+        return;
+    }
+    if (!others) {
+        if (len) {
+            tlb_flush_range_by_mmuidx(cs, start, len, MMU_IDX_ALL,
+                                      TARGET_LONG_BITS);
+        } else {
+            tlb_flush_by_mmuidx(cs, MMU_IDX_ALL);
+        }
+    } else if (len) {
+        tlb_flush_range_by_mmuidx_all_cpus_synced(cs, start, len, MMU_IDX_ALL,
+                                                  TARGET_LONG_BITS);
+    } else {
+        tlb_flush_by_mmuidx_all_cpus_synced(cs, MMU_IDX_ALL);
+    }
 }
 
 void hex_tlbw(CPUHexagonState *env, uint32_t index, uint64_t value)
 {
     uint32_t myidx = fTLB_NONPOW2WRAP(fTLB_IDXMASK(index));
     HexagonTLBState *tlb = env_archcpu(env)->tlb;
-    uint64_t old_entry = hexagon_tlb_write(tlb, myidx, value);
-    bool old_entry_valid = extract64(old_entry, 63, 1);
-    if (old_entry_valid && hexagon_cpu_mmu_enabled(env)) {
-        hex_tlb_flush_all(env_cpu(env));
+    uint32_t cached;
+    uint64_t old_entry = hexagon_tlb_write(tlb, myidx, value, &cached);
+    uint64_t start, len;
+
+    if (hexagon_cpu_mmu_enabled(env) &&
+        hexagon_tlb_entry_range(old_entry, &start, &len)) {
+        hex_tlb_flush_cached(env, cached, start, len);
     }
     hex_log_tlbw(myidx, value);
 }
@@ -49,13 +80,14 @@ void hex_tlbw(CPUHexagonState *env, uint32_t index, uint64_t value)
 void hex_tlb_invalidate_asid(CPUHexagonState *env, uint32_t asid)
 {
     HexagonTLBState *tlb = env_archcpu(env)->tlb;
-    uint32_t invalidated = hexagon_tlb_invalidate_asid(tlb, asid);
+    uint32_t cached;
+    uint32_t invalidated = hexagon_tlb_invalidate_asid(tlb, asid, &cached);
 
     qemu_log_mask(CPU_LOG_MMU,
                   "tlbinvasid: asid 0x%02" PRIx32 ", %" PRIu32 " entries\n",
                   asid, invalidated);
     if (invalidated && hexagon_cpu_mmu_enabled(env)) {
-        hex_tlb_flush_all(env_cpu(env));
+        hex_tlb_flush_cached(env, cached, 0, 0);
     }
 }
 
@@ -92,9 +124,9 @@ bool hex_tlb_find_match(CPUHexagonState *env, uint32_t VA,
     bool found;
 
     env->imprecise_exception = 0;
-    found = hexagon_tlb_find_match(cpu->tlb, asid, VA, access_type,
-                                   PA, prot, size, excp, &cause_code,
-                                   mmu_idx);
+    found = hexagon_tlb_find_match(cpu->tlb, env->threadId, asid, VA,
+                                   access_type, PA, prot, size, excp,
+                                   &cause_code, mmu_idx);
     if (*excp == HEX_EVENT_IMPRECISE) {
         env->imprecise_exception = *excp;
         *excp = 0;
