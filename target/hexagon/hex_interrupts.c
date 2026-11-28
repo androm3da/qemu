@@ -449,14 +449,19 @@ bool hex_check_interrupts(CPUHexagonState *env)
     }
 
     /*
-     * If we didn't handle the interrupt and it wasn't
-     * because we were in EX state, then we won't be able
-     * to execute the interrupt on this CPU unless something
-     * changes in the CPU state.  Clear the interrupt_request bits
-     * while preserving the IPEND bits, and we can re-assert the
-     * interrupt_request bit(s) when we execute one of those instructions.
+     * If we didn't handle the interrupt then we won't be able to execute
+     * it on this CPU unless something changes in the CPU state, which
+     * includes leaving EX state: hexagon_modify_ssr() raises the
+     * interrupt_request bit(s) again when EX is cleared.  Clear the
+     * interrupt_request bits while preserving the IPEND bits, and we can
+     * re-assert the interrupt_request bit(s) when we execute one of those
+     * instructions.
+     *
+     * Don't keep the bits set while in EX state: the CPU would take the
+     * BQL and come back here after every TB, and the monitor code of a
+     * hypervisor runs in EX state with interrupts masked.
      */
-    if (!int_handled && !ssr_ex) {
+    if (!int_handled) {
         restore_state(env, int_handled);
     } else if (int_handled) {
         assert(!cs->halted);
