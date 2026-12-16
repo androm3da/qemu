@@ -18,6 +18,16 @@ config PL011
 config PL011_C
     bool
 
+config QUP_GENI_UART
+    bool
+    # The QUP GENI UART has both a Rust and a C implementation
+    select QUP_GENI_UART_C if !HAVE_RUST
+    select QUP_GENI_UART_RUST if HAVE_RUST
+
+config QUP_GENI_UART_C
+    bool
+    select QUP_WRAPPER
+
 config SERIAL
     bool
 
