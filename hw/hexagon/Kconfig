@@ -18,6 +18,9 @@ config HEX_VIRT
     bool
     default y
     depends on HEX_DSP && FDT
+    imply AT24C
+    imply I2C_DEVICES
+    imply TEST_DEVICES
     select HEX_BOARD
     select QUP_GENI_SE
     select QUP_WRAPPER

@@ -30,6 +30,7 @@ enum {
     VIRT_UART0,
     VIRT_QUP_UART0,
     VIRT_QUP_WRAPPER0,
+    VIRT_QUP_I2C0,
     VIRT_GPT,
     VIRT_MMIO,
     VIRT_FDT,
@@ -44,14 +45,18 @@ static const int VIRTIO_IRQ_BASE = 16;
 static const int VIRT_UART0_IRQ = 15;
 /* The QUP engines take the IRQs after the last virtio one */
 static const int VIRT_QUP_UART0_IRQ = 24;
+static const int VIRT_QUP_I2C0_IRQ = 25;
 
 /* The VM host's virtual timer, in the guest's numbering */
 static const int VIRT_GPT_IRQ = 12;
+
+#define VIRT_QUP_I2C_CLK_HZ 19200000
 
 static const MemMapEntry base_memmap[] = {
     [VIRT_UART0] = { 0x10000000, 0x00001000 },
     [VIRT_QUP_UART0] = { 0x10004000, QUP_GENI_SE_MMIO_SIZE },
     [VIRT_QUP_WRAPPER0] = { 0x1000a000, QUP_WRAPPER_MMIO_SIZE },
+    [VIRT_QUP_I2C0] = { 0x10010000, QUP_GENI_SE_MMIO_SIZE },
     [VIRT_GPT] = { 0x10020000, 0x00001000 },
     [VIRT_MMIO] = { 0x11000000, 0x00001000 },
     [VIRT_FDT] = { 0x99800000, 0x00400000 },
@@ -187,6 +192,35 @@ static void virt_create_qup_uart(MachineState *ms, const char *wrappername,
     qemu_fdt_setprop_string(ms->fdt, "/aliases", "serial1", nodename);
 }
 
+static void virt_create_qup_i2c(MachineState *ms, const char *wrappername,
+                                int32_t l2vic_phandle)
+{
+    int32_t clk_phandle = qemu_fdt_alloc_phandle(ms->fdt);
+    hwaddr base = base_memmap[VIRT_QUP_I2C0].base;
+    g_autofree char *nodename = g_strdup_printf("%s/i2c@%" PRIx64,
+                                                wrappername, base);
+    DeviceState *dev = virt_new_qup_se(ms);
+
+    qdev_prop_set_string(dev, "protocol", "i2c");
+    qdev_prop_set_string(dev, "bus-name", "i2c");
+    virt_map_qup_se(ms, dev, base, VIRT_QUP_I2C0_IRQ);
+
+    /* Linux's i2c-qcom-geni insists on a source clock it has timings for */
+    qemu_fdt_add_subnode(ms->fdt, "/geni-se-clk");
+    qemu_fdt_setprop_string(ms->fdt, "/geni-se-clk", "compatible",
+                            "fixed-clock");
+    qemu_fdt_setprop_cell(ms->fdt, "/geni-se-clk", "#clock-cells", 0);
+    qemu_fdt_setprop_cell(ms->fdt, "/geni-se-clk", "clock-frequency",
+                          VIRT_QUP_I2C_CLK_HZ);
+    qemu_fdt_setprop_cell(ms->fdt, "/geni-se-clk", "phandle", clk_phandle);
+
+    virt_fdt_add_qup_se(ms, nodename, "qcom,geni-i2c", base,
+                        VIRT_QUP_I2C0_IRQ, l2vic_phandle, clk_phandle);
+    qemu_fdt_setprop_cell(ms->fdt, nodename, "#address-cells", 1);
+    qemu_fdt_setprop_cell(ms->fdt, nodename, "#size-cells", 0);
+    qemu_fdt_setprop_string(ms->fdt, "/aliases", "i2c0", nodename);
+}
+
 static void virt_init(MachineState *ms)
 {
     HexagonVirtMachineState *vms = HEXAGON_VIRT_MACHINE(ms);
@@ -245,6 +279,7 @@ static void virt_init(MachineState *ms)
                           l2vic_phandle);
     qup_wrapper = virt_create_qup_wrapper(ms);
     virt_create_qup_uart(ms, qup_wrapper, l2vic_phandle);
+    virt_create_qup_i2c(ms, qup_wrapper, l2vic_phandle);
 
     hex_board_load_fdt(ms, vms->fdt_size, fdt_addr);
 }

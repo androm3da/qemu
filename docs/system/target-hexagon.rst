@@ -107,6 +107,13 @@ The engine at ``0x10004000`` is a UART, for guests that use the Linux
     $ qemu-system-hexagon -M virt -kernel vmlinux \
         -serial mon:stdio -serial tcp::4444,server=on,wait=off
 
+The engine at ``0x10010000`` is an I2C controller, for the Linux
+``i2c-qcom-geni`` driver.  Its bus is named ``i2c``, and takes any I2C
+device that QEMU models::
+
+    $ qemu-system-hexagon -M virt -kernel vmlinux \
+        -device at24c-eeprom,bus=i2c,address=0x50,rom-size=256
+
 An engine runs the protocol of the firmware it has loaded.  The machine
 starts each with its firmware in place, and software can load another
 one, which switches the protocol.
