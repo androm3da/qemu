@@ -41,6 +41,8 @@ static const QupGeniSeProtocol *qup_geni_se_protocol(QupGeniSeState *s)
     switch (qup_geni_se_proto_of(s->regs.fw_revision)) {
     case GENI_SE_UART:
         return &qup_geni_uart_protocol;
+    case GENI_SE_I2C:
+        return &qup_geni_i2c_protocol;
     default:
         return &qup_geni_none_protocol;
     }
@@ -601,6 +603,9 @@ static void qup_reset_hold(Object *obj, ResetType type)
     if (s->protocol && !strcmp(s->protocol, "none")) {
         proto = GENI_SE_INVALID_PROTO;
     }
+    if (s->protocol && !strcmp(s->protocol, "i2c")) {
+        proto = GENI_SE_I2C;
+    }
     r->fw_revision = proto << FW_REV_PROTOCOL_SHFT;
     if (proto != GENI_SE_INVALID_PROTO) {
         r->fw_revision |= FW_REV_VERSION;
@@ -615,6 +620,7 @@ static void qup_reset_hold(Object *obj, ResetType type)
     r->dma_rx.irq_en = QUP_DMA_IRQS;
     r->dma_tx.irq_en = QUP_DMA_IRQS;
     qup_geni_uart_protocol.reset(s);
+    qup_geni_i2c_protocol.reset(s);
     p = qup_geni_se_protocol(s);
     if (p->latch_irqs) {
         p->latch_irqs(s);
@@ -634,8 +640,9 @@ static void qup_realize(DeviceState *dev, Error **errp)
         return;
     }
     if (s->protocol && strcmp(s->protocol, "uart") &&
-        strcmp(s->protocol, "none")) {
-        error_setg(errp, "'protocol' must be \"uart\" or \"none\"");
+        strcmp(s->protocol, "i2c") && strcmp(s->protocol, "none")) {
+        error_setg(errp,
+                   "'protocol' must be \"uart\", \"i2c\" or \"none\"");
         return;
     }
 
@@ -644,6 +651,8 @@ static void qup_realize(DeviceState *dev, Error **errp)
     s->dma_as_ready = true;
 
     qup_geni_uart_realize(s);
+    /* The bus is there whichever firmware is loaded */
+    s->i2c.bus = i2c_init_bus(dev, s->i2c.bus_name);
 }
 
 static void qup_init(Object *obj)
@@ -684,6 +693,9 @@ static int qup_post_load(void *opaque, int version_id)
     }
     qup_geni_se_update_irq(s);
     if (!qup_geni_uart_protocol.post_load(s)) {
+        return -EINVAL;
+    }
+    if (!qup_geni_i2c_protocol.post_load(s)) {
         return -EINVAL;
     }
     return 0;
@@ -754,6 +766,10 @@ static const VMStateDescription vmstate_qup_geni_se = {
                        vmstate_qup_geni_uart, QupGeniUartRegs),
         VMSTATE_END_OF_LIST()
     },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_qup_geni_i2c,
+        NULL
+    },
 };
 
 static const Property qup_properties[] = {
@@ -761,6 +777,7 @@ static const Property qup_properties[] = {
     DEFINE_PROP_LINK("memory", QupGeniSeState, dma_mr,
                      TYPE_MEMORY_REGION, MemoryRegion *),
     DEFINE_PROP_STRING("protocol", QupGeniSeState, protocol),
+    DEFINE_PROP_STRING("bus-name", QupGeniSeState, i2c.bus_name),
 };
 
 static void qup_class_init(ObjectClass *klass, const void *data)

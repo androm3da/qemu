@@ -11,6 +11,7 @@
 
 #include "chardev/char-fe.h"
 #include "hw/core/sysbus.h"
+#include "hw/i2c/i2c.h"
 #include "hw/misc/qup-geni-se.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
@@ -107,6 +108,7 @@
 
 /* Protocol constants */
 #define GENI_SE_UART                    2
+#define GENI_SE_I2C                     3
 /* No firmware has been loaded */
 #define GENI_SE_INVALID_PROTO           0xff
 
@@ -116,8 +118,13 @@
 
 /* Main sequencer interrupt bits (IRQ_STATUS, IRQ_EN and IRQ_CLEAR) */
 #define M_CMD_DONE                      (1U << 0)
+#define M_CMD_OVERRUN                   (1U << 1)
+#define M_ILLEGAL_CMD                   (1U << 2)
+#define M_CMD_FAILURE                   (1U << 3)
 #define M_CMD_CANCEL                    (1U << 4)
 #define M_CMD_ABORT                     (1U << 5)
+#define M_RX_FIFO_WATERMARK             (1U << 26)
+#define M_RX_FIFO_LAST                  (1U << 27)
 #define M_TX_FIFO_WATERMARK             (1U << 30)
 
 /* Secondary sequencer interrupt bits */
@@ -225,6 +232,28 @@ typedef struct QupGeniUart {
     QupGeniUartRegs regs;
 } QupGeniUart;
 
+typedef struct QupGeniI2cRegs {
+    uint32_t tx_trans_len;
+    uint32_t rx_trans_len;
+    uint32_t scl_counters;
+    /* The M_CMD opcode in progress, or 0 */
+    uint32_t cmd;
+    /* Bytes of the current command still to move */
+    uint32_t remaining;
+    uint8_t address;
+    /* Hold the bus when the current command ends */
+    bool stretch;
+    /* The current command has put its start condition on the bus */
+    bool addressed;
+} QupGeniI2cRegs;
+
+/* What the I2C protocol adds to the engine */
+typedef struct QupGeniI2c {
+    I2CBus *bus;
+    char *bus_name;
+    QupGeniI2cRegs regs;
+} QupGeniI2c;
+
 typedef struct QupGeniSeState QupGeniSeState;
 DECLARE_INSTANCE_CHECKER(QupGeniSeState, QUP_GENI_SE, TYPE_QUP_GENI_SE)
 
@@ -281,10 +310,13 @@ struct QupGeniSeState {
     char *protocol;
 
     QupGeniUart uart;
+    QupGeniI2c i2c;
 };
 
 extern const QupGeniSeProtocol qup_geni_uart_protocol;
 extern const VMStateDescription vmstate_qup_geni_uart;
+extern const QupGeniSeProtocol qup_geni_i2c_protocol;
+extern const VMStateDescription vmstate_qup_geni_i2c;
 void qup_geni_uart_realize(QupGeniSeState *s);
 
 void qup_geni_se_update_irq(QupGeniSeState *s);

@@ -304,6 +304,7 @@ config QUP_WRAPPER
 
 config QUP_GENI_SE
     bool
+    select I2C
 
 source macio/Kconfig
 
