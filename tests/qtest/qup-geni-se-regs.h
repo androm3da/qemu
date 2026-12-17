@@ -9,6 +9,7 @@
 #define QTEST_QUP_GENI_SE_REGS_H
 
 #define SE_GENI_STATUS              0x040
+#define GENI_FW_REVISION_RO         0x068
 #define SE_GENI_DMA_MODE_EN         0x258
 #define SE_GENI_M_CMD0              0x600
 #define SE_GENI_M_CMD_CTRL          0x604
@@ -26,6 +27,7 @@
 #define SE_GENI_RX_FIFO_STATUS      0x804
 #define SE_GENI_TX_WATERMARK_REG    0x80c
 #define SE_GENI_RX_WATERMARK_REG    0x810
+#define SE_GENI_M_GP_LENGTH         0x910
 
 #define SE_DMA_TX_PTR_L             0xc30
 #define SE_DMA_TX_PTR_H             0xc34
@@ -43,6 +45,8 @@
 #define SE_DMA_RX_LEN_IN            0xd54
 #define SE_DMA_RX_FSM_RST           0xd58
 
+#define SE_GENI_FW_REVISION         0x1000
+
 #define DMA_DONE                    (1U << 0)
 #define DMA_EOT                     (1U << 1)
 #define DMA_ERROR                   (1U << 2)
@@ -56,7 +60,11 @@
 #define GENI_CMD_CANCEL             (1U << 2)
 
 #define M_CMD_DONE                  (1U << 0)
+#define M_CMD_FAILURE               (1U << 3)
+#define M_CMD_CANCEL                (1U << 4)
 #define M_CMD_ABORT                 (1U << 5)
+#define M_RX_FIFO_WATERMARK         (1U << 26)
+#define M_RX_FIFO_LAST              (1U << 27)
 #define M_TX_FIFO_WATERMARK         (1U << 30)
 
 #define S_CMD_CANCEL                (1U << 4)

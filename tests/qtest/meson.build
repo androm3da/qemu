@@ -332,7 +332,11 @@ qtests_hexagon = ['boot-serial-test', 'hexagon-config-test', 'l2vic-test',
                   'qcom-dsp-test',
                   'qct-qtimer-test'] + \
   (config_all_devices.has_key('CONFIG_QUP_GENI_SE') ?
-   ['qup-geni-uart-test'] : [])
+   ['qup-geni-uart-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_QUP_GENI_SE') and
+   config_all_devices.has_key('CONFIG_AT24C') and
+   config_all_devices.has_key('CONFIG_TMP105') ?
+   ['qup-geni-i2c-test'] : [])
 
 qos_test_ss = ss.source_set()
 qos_test_ss.add(
