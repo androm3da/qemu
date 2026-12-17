@@ -22,6 +22,7 @@
 
 enum {
     VIRT_UART0,
+    VIRT_GPT,
     VIRT_MMIO,
     VIRT_FDT,
     VIRT_BOOT,
@@ -34,8 +35,12 @@ enum {
 static const int VIRTIO_IRQ_BASE = 16;
 static const int VIRT_UART0_IRQ = 15;
 
+/* The VM host's virtual timer, in the guest's numbering */
+static const int VIRT_GPT_IRQ = 12;
+
 static const MemMapEntry base_memmap[] = {
     [VIRT_UART0] = { 0x10000000, 0x00001000 },
+    [VIRT_GPT] = { 0x10020000, 0x00001000 },
     [VIRT_MMIO] = { 0x11000000, 0x00001000 },
     [VIRT_FDT] = { 0x99800000, 0x00400000 },
     [VIRT_BOOT] = { 0x99c00000, 0x00000200 },
@@ -109,6 +114,8 @@ static void virt_init(MachineState *ms)
     hex_board_fdt_add_hvx(ms, m_cfg);
 
     l2vic_phandle = hex_board_fdt_add_l2vic(ms, m_cfg);
+    hex_board_fdt_add_vm_timer(ms, base_memmap[VIRT_GPT].base,
+                               base_memmap[VIRT_GPT].size, VIRT_GPT_IRQ);
     hex_board_create_virtio(ms, base_memmap[VIRT_MMIO].base,
                             base_memmap[VIRT_MMIO].size, VIRTIO_IRQ_BASE,
                             VIRTIO_DEV_COUNT, l2vic_phandle);
