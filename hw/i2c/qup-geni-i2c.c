@@ -56,7 +56,8 @@ static void qup_i2c_latch_irqs(QupGeniSeState *s)
     QupGeniI2cRegs *i = &s->i2c.regs;
     uint32_t status = 0;
 
-    if (i->cmd == I2C_WRITE && i->remaining > 0 && r->geni_tx_watermark > 0) {
+    if (i->cmd == I2C_WRITE && !r->dma_mode_enabled && i->remaining > 0 &&
+        r->geni_tx_watermark > 0) {
         status |= M_TX_FIFO_WATERMARK;
     }
     if (r->geni_rx_watermark > 0 && r->rx_fifo_len >= r->geni_rx_watermark) {
@@ -94,6 +95,8 @@ static void qup_i2c_stop_cmd(QupGeniSeState *s, uint32_t status)
 {
     qup_i2c_release(s);
     qup_geni_se_rx_flush(&s->regs);
+    s->regs.dma_tx.armed = false;
+    s->regs.dma_rx.armed = false;
     qup_i2c_finish(s, status);
 }
 
@@ -174,12 +177,116 @@ static void qup_i2c_fill_rx(QupGeniSeState *s)
     }
 }
 
+/*
+ * The DMA helpers below re-check the command and the DMA after each access
+ * to guest memory, which may have written to this device's registers.
+ */
+static void qup_i2c_dma_tx(QupGeniSeState *s)
+{
+    QupGeniSeRegs *r = &s->regs;
+    QupGeniI2cRegs *i = &s->i2c.regs;
+    QupGeniSeDma *dma = &r->dma_tx;
+    uint8_t buf[DMA_CHUNK_SIZE];
+
+    while (i->cmd == I2C_WRITE && dma->armed) {
+        hwaddr addr = qup_geni_se_dma_addr(dma) + dma->done;
+        size_t count = MIN(MIN(dma->len - dma->done, i->remaining),
+                           DMA_CHUNK_SIZE);
+        bool ok;
+
+        if (count == 0) {
+            qup_geni_se_dma_finish(dma, true);
+            return;
+        }
+
+        ok = qup_geni_se_dma_read(s, addr, buf, count);
+        if (i->cmd != I2C_WRITE || !dma->armed) {
+            return;
+        }
+        if (!ok) {
+            qup_geni_se_dma_finish(dma, false);
+            return;
+        }
+
+        for (size_t n = 0; n < count; n++) {
+            r->geni_m_gp_length++;
+            if (i2c_send(s->i2c.bus, buf[n])) {
+                qup_i2c_nack(s);
+                return;
+            }
+            i->remaining--;
+            dma->done++;
+        }
+    }
+}
+
+static void qup_i2c_dma_rx(QupGeniSeState *s)
+{
+    QupGeniSeRegs *r = &s->regs;
+    QupGeniI2cRegs *i = &s->i2c.regs;
+    QupGeniSeDma *dma = &r->dma_rx;
+    uint8_t buf[DMA_CHUNK_SIZE];
+
+    while (i->cmd == I2C_READ && dma->armed) {
+        hwaddr addr = qup_geni_se_dma_addr(dma) + dma->done;
+        size_t count = MIN(MIN(dma->len - dma->done, i->remaining),
+                           DMA_CHUNK_SIZE);
+        bool ok;
+
+        if (count == 0) {
+            qup_geni_se_dma_finish(dma, true);
+            return;
+        }
+
+        for (size_t n = 0; n < count; n++) {
+            buf[n] = i2c_recv(s->i2c.bus);
+        }
+        ok = qup_geni_se_dma_write(s, addr, buf, count);
+        if (i->cmd != I2C_READ || !dma->armed) {
+            return;
+        }
+        if (!ok) {
+            qup_geni_se_dma_finish(dma, false);
+            return;
+        }
+
+        dma->done += count;
+        i->remaining -= count;
+        r->geni_m_gp_length += count;
+    }
+}
+
+static void qup_i2c_dma(QupGeniSeState *s)
+{
+    qup_i2c_dma_tx(s);
+    qup_i2c_dma_rx(s);
+}
+
+/*
+ * Software programs DMA after it issues the command, and reuses neither on
+ * failure.  Wait for the DMA before putting anything on the bus, so that a
+ * NACK cannot leave a stale buffer armed for the next command.
+ */
+static bool qup_i2c_waiting_for_dma(const QupGeniSeState *s)
+{
+    const QupGeniI2cRegs *i = &s->i2c.regs;
+
+    if (!s->regs.dma_mode_enabled || i->remaining == 0) {
+        return false;
+    }
+    return i->cmd == I2C_WRITE ? !s->regs.dma_tx.armed
+                               : !s->regs.dma_rx.armed;
+}
+
 /* Make whatever progress the current command can */
 static void qup_i2c_run(QupGeniSeState *s)
 {
     QupGeniI2cRegs *i = &s->i2c.regs;
 
     if (!qup_i2c_data_cmd(i)) {
+        return;
+    }
+    if (qup_i2c_waiting_for_dma(s)) {
         return;
     }
     if (!i->addressed) {
@@ -189,7 +296,11 @@ static void qup_i2c_run(QupGeniSeState *s)
         }
         i->addressed = true;
     }
-    if (i->cmd == I2C_READ) {
+    if (s->regs.dma_mode_enabled) {
+        if (!qup_geni_se_run_dma(s, qup_i2c_dma)) {
+            return;
+        }
+    } else if (i->cmd == I2C_READ) {
         qup_i2c_fill_rx(s);
     }
     /* A NACK ends the command inside the data movers */
@@ -210,7 +321,7 @@ static void qup_i2c_tx_fifo_write(QupGeniSeState *s, uint32_t word)
     uint8_t data[BYTES_PER_FIFO_WORD];
     uint32_t len;
 
-    if (i->cmd != I2C_WRITE) {
+    if (i->cmd != I2C_WRITE || s->regs.dma_mode_enabled) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "qup-geni-se: TX FIFO write with no I2C FIFO write "
                       "command active\n");
