@@ -28,9 +28,22 @@
 
 #define QUP_DMA_IRQS    (DMA_DONE | DMA_EOT | DMA_AHB_ERR | DMA_RESET_DONE)
 
+/* What an engine does with no firmware, or with one that isn't modelled */
+static const QupGeniSeProtocol qup_geni_none_protocol;
+
+static uint32_t qup_geni_se_proto_of(uint32_t revision)
+{
+    return (revision & FW_REV_PROTOCOL_MSK) >> FW_REV_PROTOCOL_SHFT;
+}
+
 static const QupGeniSeProtocol *qup_geni_se_protocol(QupGeniSeState *s)
 {
-    return &qup_geni_uart_protocol;
+    switch (qup_geni_se_proto_of(s->regs.fw_revision)) {
+    case GENI_SE_UART:
+        return &qup_geni_uart_protocol;
+    default:
+        return &qup_geni_none_protocol;
+    }
 }
 
 void qup_geni_se_update_irq(QupGeniSeState *s)
@@ -324,6 +337,40 @@ static uint64_t qup_read(void *opaque, hwaddr offset, unsigned size)
     }
 }
 
+/*
+ * The guest has loaded a firmware.  Whatever the old one was doing is lost,
+ * but the configuration registers, which the loader fills in first, are kept.
+ */
+static void qup_geni_se_load_firmware(QupGeniSeState *s, uint32_t revision)
+{
+    QupGeniSeRegs *r = &s->regs;
+    const QupGeniSeProtocol *p = qup_geni_se_protocol(s);
+
+    if (qup_geni_se_proto_of(revision) ==
+        qup_geni_se_proto_of(r->fw_revision)) {
+        r->fw_revision = revision;
+        return;
+    }
+
+    if (p->stop) {
+        p->stop(s);
+    }
+    r->fw_revision = revision;
+    r->geni_status = 0;
+    r->geni_m_cmd0 = 0;
+    r->geni_m_irq_status = 0;
+    r->geni_s_cmd0 = 0;
+    r->geni_s_irq_status = 0;
+    qup_geni_se_rx_flush(r);
+    r->dma_rx.armed = false;
+    r->dma_tx.armed = false;
+
+    p = qup_geni_se_protocol(s);
+    if (p->latch_irqs) {
+        p->latch_irqs(s);
+    }
+}
+
 /* Returns true if an interrupt line may have changed */
 static bool qup_reg_write(QupGeniSeState *s, hwaddr offset, uint32_t value)
 {
@@ -401,12 +448,19 @@ static bool qup_reg_write(QupGeniSeState *s, hwaddr offset, uint32_t value)
     case SE_IRQ_EN:
     case SE_GENI_S_IRQ_STATUS:
         return false;
+    case SE_GENI_FW_REVISION:
+        qup_geni_se_load_firmware(s, value);
+        return true;
+    /* Nothing depends on the rest of what the firmware loader writes */
+    case SE_GENI_S_FW_REVISION:
+    case SE_GENI_INIT_CFG_REVISION:
+    case SE_GENI_S_INIT_CFG_REVISION:
+    case SE_GENI_CGC_CTRL:
     case SE_GENI_CFG_SEQ_START:
-        if (value & 1) {
-            qemu_log_mask(LOG_UNIMP,
-                          "qup-geni-se: configuration sequence start "
-                          "attempted - protocol switching not supported\n");
-        }
+    case SE_DMA_GENERAL_CFG:
+    case SE_GENI_CLK_CTRL:
+    case SE_DMA_IF_EN:
+    case SE_FIFO_IF_DISABLE:
         return false;
     case SE_GENI_M_CMD0:
         if (!p->m_cmd) {
@@ -466,6 +520,10 @@ static bool qup_reg_write(QupGeniSeState *s, hwaddr offset, uint32_t value)
         if (p->write && p->write(s, offset, value)) {
             return false;
         }
+        if ((offset >= SE_GENI_CFG_REG0 && offset < SE_GENI_CFG_REG_END) ||
+            (offset >= SE_GENI_CFG_RAMN && offset < SE_GENI_CFG_RAMN_END)) {
+            return false;
+        }
         break;
     }
 
@@ -482,6 +540,7 @@ static bool qup_may_unblock_rx(hwaddr offset)
     case SE_GENI_S_CMD0:
     case SE_DMA_RX_BASE + DMA_LEN:
     case SE_GENI_S_CMD_CTRL_REG:
+    case SE_GENI_FW_REVISION:
         return true;
     default:
         return false;
@@ -532,13 +591,20 @@ static void qup_reset_hold(Object *obj, ResetType type)
     QupGeniSeState *s = QUP_GENI_SE(obj);
     QupGeniSeRegs *r = &s->regs;
     const QupGeniSeProtocol *p = qup_geni_se_protocol(s);
+    uint32_t proto = GENI_SE_UART;
 
     if (p->stop) {
         p->stop(s);
     }
     s->dma_busy = false;
     memset(r, 0, sizeof(*r));
-    r->fw_revision = (GENI_SE_UART << FW_REV_PROTOCOL_SHFT) | FW_REV_VERSION;
+    if (s->protocol && !strcmp(s->protocol, "none")) {
+        proto = GENI_SE_INVALID_PROTO;
+    }
+    r->fw_revision = proto << FW_REV_PROTOCOL_SHFT;
+    if (proto != GENI_SE_INVALID_PROTO) {
+        r->fw_revision |= FW_REV_VERSION;
+    }
     r->geni_tx_watermark = DEF_TX_WM;
     r->geni_rx_watermark = DEF_RX_WM;
     r->geni_rx_rfr_watermark = DEF_RX_WM;
@@ -565,6 +631,11 @@ static void qup_realize(DeviceState *dev, Error **errp)
 
     if (!s->dma_mr) {
         error_setg(errp, "'memory' link not set");
+        return;
+    }
+    if (s->protocol && strcmp(s->protocol, "uart") &&
+        strcmp(s->protocol, "none")) {
+        error_setg(errp, "'protocol' must be \"uart\" or \"none\"");
         return;
     }
 
@@ -689,6 +760,7 @@ static const Property qup_properties[] = {
     DEFINE_PROP_CHR("chardev", QupGeniSeState, uart.chr),
     DEFINE_PROP_LINK("memory", QupGeniSeState, dma_mr,
                      TYPE_MEMORY_REGION, MemoryRegion *),
+    DEFINE_PROP_STRING("protocol", QupGeniSeState, protocol),
 };
 
 static void qup_class_init(ObjectClass *klass, const void *data)

@@ -572,6 +572,10 @@ static void qup_uart_stop(QupGeniSeState *s)
 {
     /* Forget the pending wait on the backend */
     qup_clear_tx_watch(s);
+    s->uart.regs.tx_pending_len = 0;
+    s->uart.regs.tx_remaining = 0;
+    s->uart.regs.tx_enabled = false;
+    s->uart.regs.rx_enabled = false;
 }
 
 static void qup_uart_s_cmd(QupGeniSeState *s, uint32_t opcode)

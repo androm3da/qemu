@@ -17,8 +17,11 @@
 #include "system/memory.h"
 
 /* Common SE registers */
+#define SE_GENI_INIT_CFG_REVISION       0x000
+#define SE_GENI_S_INIT_CFG_REVISION     0x004
 #define GENI_FORCE_DEFAULT              0x020
 #define GENI_OUTPUT_CTRL                0x024
+#define SE_GENI_CGC_CTRL                0x028
 #define SE_GENI_STATUS                  0x040
 #define GENI_SER_M_CLK_CFG              0x048
 #define GENI_SER_S_CLK_CFG              0x04c
@@ -26,6 +29,9 @@
 #define GENI_FW_REVISION_RO             0x068
 #define SE_GENI_CLK_SEL                 0x07c
 #define SE_GENI_CFG_SEQ_START           0x084
+/* The configuration registers that the firmware loader fills in */
+#define SE_GENI_CFG_REG0                0x100
+#define SE_GENI_CFG_REG_END             0x500
 #define SE_GENI_DMA_MODE_EN             0x258
 #define SE_GENI_TX_PACKING_CFG0         0x260
 #define SE_GENI_TX_PACKING_CFG1         0x264
@@ -59,6 +65,16 @@
 #define SE_IRQ_EN                       0xe1c
 #define SE_HW_PARAM0                    0xe24
 #define SE_HW_PARAM1                    0xe28
+#define SE_DMA_GENERAL_CFG              0xe30
+
+/* Firmware load registers */
+#define SE_GENI_FW_REVISION             0x1000
+#define SE_GENI_S_FW_REVISION           0x1004
+#define SE_GENI_CFG_RAMN                0x1010
+#define SE_GENI_CFG_RAMN_END            0x2000
+#define SE_GENI_CLK_CTRL                0x2000
+#define SE_DMA_IF_EN                    0x2004
+#define SE_FIFO_IF_DISABLE              0x2008
 
 /* DMA registers: the two directions are laid out alike */
 #define SE_DMA_TX_BASE                  0xc30
@@ -85,11 +101,14 @@
 #define GENI_CMD_CANCEL                 (1U << 2)
 
 /* FW revision fields */
+#define FW_REV_PROTOCOL_MSK             0xff00U
 #define FW_REV_PROTOCOL_SHFT            8
 #define FW_REV_VERSION                  1
 
 /* Protocol constants */
 #define GENI_SE_UART                    2
+/* No firmware has been loaded */
+#define GENI_SE_INVALID_PROTO           0xff
 
 /* M_CMD0 / S_CMD0 fields */
 #define M_OPCODE_MSK                    0xf8000000U
@@ -258,6 +277,8 @@ struct QupGeniSeState {
     bool dma_as_ready;
     /* Prevent DMA to this device's MMIO from recursively starting DMA */
     bool dma_busy;
+    /* The protocol of the firmware that is loaded at reset */
+    char *protocol;
 
     QupGeniUart uart;
 };

@@ -107,6 +107,10 @@ The engine at ``0x10004000`` is a UART, for guests that use the Linux
     $ qemu-system-hexagon -M virt -kernel vmlinux \
         -serial mon:stdio -serial tcp::4444,server=on,wait=off
 
+An engine runs the protocol of the firmware it has loaded.  The machine
+starts each with its firmware in place, and software can load another
+one, which switches the protocol.
+
 .. _hexagon-semihosting:
 
 Semihosting
