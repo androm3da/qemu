@@ -108,8 +108,12 @@ tests += {
   # Also run for v75, v81 and v85 below.
   'hmx_subcol.c': {'cflags': [cflags, '-mv73'],
                    'qemu_args': ['-cpu', 'v73']},
+  'hmx_fp.c': {'cflags': [cflags, '-mv81']},
   'hmx_fault.c': {'cflags': [cflags, '-mv81']},
   'hmx_thread.c': {'cflags': [cflags, '-mv81']},
+  # HMX without BF16; the variant below is without floating point.
+  'hmx_features.c': {'cflags': [cflags, '-mv81'],
+                     'qemu_args': ['-cpu', 'v81,hmx-bf16=off']},
   # Run again for v81 below: the FP multiply differs.
   'hmx_limits.c': {'cflags': [cflags, '-mv73'],
                    'qemu_args': ['-cpu', 'v73']},
@@ -120,6 +124,12 @@ tests += {
   # Run again on v73 and v81 below: the multiplies differ.
   'hmx_split_loads.c': {'cflags': [cflags, '-mv68'],
                         'qemu_args': ['-cpu', 'v68']},
+  # F8 HMX instructions are v81-only; run on v79 where the rest of HMX
+  # exists.
+  'hmx_rev_gating.c': {
+    'cflags': [cflags, '-mv79', '-O2'],
+    'qemu_args': ['-cpu', 'v79'],
+  },
   'invalid-encoding.c': {'cflags': cflags, 'qemu_args': ['-cpu', 'v85']},
   'invalid-slots.c': {'cflags': cflags},
   'icinva.c': {'cflags': cflags},
@@ -254,6 +264,13 @@ tests += [
       'cflags': [cflags, '-mv81'],
       'qemu_args': ['-cpu', 'v81'],
       'exe_name': 'hmx_split_loads-v81',
+    },
+  },
+  {
+    'hmx_features.c': {
+      'cflags': [cflags, '-mv81', '-DNO_FP'],
+      'qemu_args': ['-cpu', 'v81,hmx-fp=off'],
+      'exe_name': 'hmx_features-no-fp',
     },
   },
   {
