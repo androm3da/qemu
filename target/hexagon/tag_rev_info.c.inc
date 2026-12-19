@@ -633,6 +633,12 @@ static const struct tag_rev_info tag_rev_info[XX_LAST_OPCODE] = {
     [M8_cvt_rs_uh_2x1] = {
         .introduced = HEX_VER_V73, .removed = HEX_VER_NONE
     },
+    [M8_cvt_rs_uh_2x1_sc0] = {
+        .introduced = HEX_VER_V85, .removed = HEX_VER_NONE
+    },
+    [M8_cvt_rs_uh_2x1_sc1] = {
+        .introduced = HEX_VER_V85, .removed = HEX_VER_NONE
+    },
     [M8_cvt_rs_uh_2x2] = {
         .introduced = HEX_VER_V73, .removed = HEX_VER_NONE
     },

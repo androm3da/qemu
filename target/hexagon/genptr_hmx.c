@@ -610,3 +610,140 @@ void gen_hmx_fxp(DisasContext *ctx, TCGv_i32 rs, TCGv_i32 rt,
     tcg_gen_br(tap);
     gen_set_label(done);
 }
+
+/* Skip the packet flush when no convert has deferred an update. */
+void gen_hmx_commit(void)
+{
+    TCGv_ptr hmx = gen_hmx_state();
+    TCGv_i32 pending = tcg_temp_new_i32();
+    TCGv_i32 clear = tcg_temp_new_i32();
+    TCGLabel *done = gen_new_label();
+
+    tcg_gen_ld_i32(pending, hmx, offsetof(HmxState, cvt_fxp_pending));
+    tcg_gen_ld_i32(clear, hmx, offsetof(HmxState, cvt_acc_clear_pending));
+    tcg_gen_or_i32(pending, pending, clear);
+    tcg_gen_brcondi_i32(TCG_COND_EQ, pending, 0, done);
+    gen_helper_hmx_commit_packet(tcg_env);
+    gen_set_label(done);
+}
+
+/*
+ * Increment just the bits in a spatial mask, wrapping back to zero:
+ * (i - mask) & mask == ((i | ~mask) + 1) & mask for a masked index.
+ */
+static void gen_hmx_next(TCGv_i32 i, TCGv_i32 mask)
+{
+    tcg_gen_sub_i32(i, i, mask);
+    tcg_gen_and_i32(i, i, mask);
+}
+
+/* Store one spatial position, preserving the access width of each format. */
+static void gen_hmx_store_row(DisasContext *ctx, TCGv_ptr row, TCGv_i32 addr,
+                              int fmt)
+{
+    bool cm = fmt == HMX_CVTST_CM;
+    bool paired = fmt == HMX_CVTST_2X2;
+    int channels = paired ? HMX_OUTPUT_CHANNELS / 2 : HMX_OUTPUT_CHANNELS;
+    int step = paired ? 2 : 1;
+    TCGv_i32 val = tcg_temp_new_i32();
+    TCGv_i32 word = tcg_temp_new_i32();
+    TCGv_i32 n = tcg_temp_new_i32();
+    TCGLabel *loop = gen_new_label();
+
+    tcg_gen_movi_i32(n, channels);
+    gen_set_label(loop);
+    for (int i = 0; i < 4; i++) {
+        int channel = i * step + paired;
+
+        tcg_gen_ld16u_i32(val, row, channel * sizeof(uint16_t));
+        tcg_gen_shri_i32(val, val, 4);
+        if (cm) {
+            if (i == 0) {
+                tcg_gen_ext8u_i32(word, val);
+            } else {
+                tcg_gen_deposit_i32(word, word, val, i * 8, 8);
+            }
+        } else {
+            tcg_gen_qemu_st_i32(val, addr, ctx->mem_idx, MO_UB);
+            tcg_gen_addi_i32(addr, addr, 4);
+        }
+    }
+    if (cm) {
+        tcg_gen_qemu_st_i32(word, addr, ctx->mem_idx, MO_LEUL);
+        tcg_gen_addi_i32(addr, addr, 4);
+    }
+    tcg_gen_addi_ptr(row, row, 4 * step * sizeof(uint16_t));
+    tcg_gen_subi_i32(n, n, 4);
+    tcg_gen_brcondi_i32(TCG_COND_NE, n, 0, loop);
+}
+
+void gen_hmx_cvt_store(DisasContext *ctx, TCGv_i32 rs, TCGv_i32 rt,
+                       int fmt, int age)
+{
+    bool cm = fmt == HMX_CVTST_CM;
+    int spatial = cm ? HMX_SPATIAL_MASK_BITS_CM : HMX_SPATIAL_MASK_BITS_SM;
+    TCGv_ptr hmx = gen_hmx_state();
+    TCGv_ptr cvt = tcg_temp_new_ptr();
+    TCGv_ptr row = tcg_temp_new_ptr();
+    TCGv_i32 base = tcg_temp_new_i32();
+    TCGv_i32 dy = tcg_temp_new_i32();
+    TCGv_i32 addr = tcg_temp_new_i32();
+    TCGv_i32 ybase = tcg_temp_new_i32();
+    TCGv_i32 xm = tcg_temp_new_i32(), ym = tcg_temp_new_i32();
+    TCGv_i32 xoff = tcg_temp_new_i32(), yoff = tcg_temp_new_i32();
+    TCGv_i32 x = tcg_temp_new_i32(), y = tcg_temp_new_i32();
+    TCGv_i32 ax = tcg_temp_new_i32(), ay = tcg_temp_new_i32();
+    TCGv_i32 first = tcg_temp_new_i32(), s = tcg_temp_new_i32();
+    TCGv_i32 tmp = tcg_temp_new_i32();
+    TCGLabel *next_y = gen_new_label(), *next_x = gen_new_label();
+
+#ifndef CONFIG_USER_ONLY
+    gen_helper_hmx_check_cvt_store(tcg_env, rs, rt);
+#endif
+    gen_hmx_commit();
+    tcg_gen_addi_ptr(cvt, hmx, offsetof(HmxState, cvt_fxp));
+    tcg_gen_andi_i32(base, rs, -HMX_ACT_CROUTON_SIZE);
+    tcg_gen_andi_i32(dy, rt, -HMX_ACT_CROUTON_SIZE);
+    tcg_gen_andi_i32(ym, rt, spatial);
+    tcg_gen_xori_i32(xm, ym, spatial);
+    tcg_gen_and_i32(xoff, rs, xm);
+    tcg_gen_and_i32(yoff, rs, ym);
+
+    /* Rotate the convert row around (xoff, yoff), starting at memory x=0. */
+    tcg_gen_neg_i32(first, xoff);
+    tcg_gen_and_i32(first, first, xm);
+    tcg_gen_mov_i32(y, yoff);
+    tcg_gen_movi_i32(ay, 0);
+    gen_set_label(next_y);
+    tcg_gen_movcond_i32(TCG_COND_LTU, ybase, y, yoff, dy,
+                        tcg_constant_i32(0));
+    tcg_gen_add_i32(ybase, ybase, base);
+    tcg_gen_add_i32(ybase, ybase, y);
+    tcg_gen_movi_i32(x, 0);
+    tcg_gen_mov_i32(ax, first);
+    gen_set_label(next_x);
+    tcg_gen_or_i32(s, ax, ay);
+    if (cm) {
+        tcg_gen_shri_i32(s, s, 5);
+    } else {
+        tcg_gen_andi_i32(tmp, s, 3);
+        tcg_gen_extract_i32(s, s, 7, 4);
+        tcg_gen_shli_i32(s, s, 2);
+        tcg_gen_or_i32(s, s, tmp);
+    }
+    tcg_gen_muli_i32(s, s, sizeof_field(HmxCvtStateFxp, data[0]));
+    tcg_gen_movcond_i32(TCG_COND_LTU, tmp, x, xoff,
+                        tcg_constant_i32((1 + age) * sizeof(HmxCvtStateFxp)),
+                        tcg_constant_i32(0));
+    tcg_gen_add_i32(s, s, tmp);
+    tcg_gen_ext_i32_ptr(row, s);
+    tcg_gen_add_ptr(row, row, cvt);
+    tcg_gen_add_i32(addr, ybase, x);
+    gen_hmx_store_row(ctx, row, addr, fmt);
+    gen_hmx_next(ax, xm);
+    gen_hmx_next(x, xm);
+    tcg_gen_brcondi_i32(TCG_COND_NE, x, 0, next_x);
+    gen_hmx_next(y, ym);
+    gen_hmx_next(ay, ym);
+    tcg_gen_brcondi_i32(TCG_COND_NE, ay, 0, next_y);
+}

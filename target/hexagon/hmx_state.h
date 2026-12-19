@@ -46,6 +46,10 @@ typedef struct HmxAccFp {
     uint64_t data[HMX_SPATIAL_DIM_FP][HMX_OUTPUT_CHANNELS];
 } HmxAccFp;
 
+/* Which accumulator a deferred clear and swap applies to */
+#define HMX_ACC_CLEAR_FXP 1
+#define HMX_ACC_CLEAR_FP  2
+
 typedef struct HmxAccSet {
     HmxAccFxp fxp_primary;
     HmxAccFxp fxp_secondary;
@@ -137,6 +141,7 @@ typedef struct HmxState {
      */
     uint32_t cvt_fxp_pending;      /* 1 = future has uncommitted data */
     uint32_t cvt_fxp_pending_age;  /* 1 = pipeline should age at commit */
+    uint32_t cvt_fxp_pending_pc;   /* PC of the fb=0 pass */
 
     /*
      * Deferred accumulator clear/flip.
@@ -144,7 +149,7 @@ typedef struct HmxState {
      * when two CVT instructions share a packet, both must read the same
      * accumulator.  So the clear+flip is deferred to the end of the packet.
      */
-    uint32_t cvt_acc_clear_pending;
+    uint32_t cvt_acc_clear_pending;  /* HMX_ACC_CLEAR_* */
     uint32_t cvt_acc_clear_set;    /* Which acc set to clear */
 } HmxState;
 
@@ -293,6 +298,29 @@ static inline int hmx_compute_indices(int start, int stop, int inc,
 #define HMX_CVT_RELU_BIT   8
 #define HMX_CVT_RETAIN_BIT 9
 
+/* Deferred convert store format */
+#define HMX_CVTST_NORMAL   0
+#define HMX_CVTST_CM       1
+#define HMX_CVTST_2X2      2
+
+/* Deferred convert store age */
+#define HMX_CVTST_AGE0     0
+#define HMX_CVTST_AGE1     1
+
+/* Convert scalar type (for cvt_rs) */
+#define HMX_CVT_RS_UB      0
+#define HMX_CVT_RS_UB_SC0  1
+#define HMX_CVT_RS_UB_SC1  2
+#define HMX_CVT_RS_UH_2X1  3
+#define HMX_CVT_RS_UH_2X2  4
+#define HMX_CVT_RS_UH_2X1_SC0 8
+#define HMX_CVT_RS_UH_2X1_SC1 9
+
+/* Sub-columns of a fixed-point accumulator that a convert reads. */
+#define HMX_SUBCOL_BOTH 0
+#define HMX_SUBCOL_LOW  1
+#define HMX_SUBCOL_HIGH 2
+
 /* Macros to pack/unpack helper parameters */
 #define HMX_PACK_WEI(type, mod)   ((type) | ((mod) << 8))
 #define HMX_UNPACK_WEI_TYPE(p)    ((p) & 0xFF)
@@ -397,10 +425,5 @@ static inline uint32_t hmx_bias_output_bias_unsigned(uint64_t raw)
     uint32_t bits11_4 = (raw >> 23) & 0xFF; /* Out bias[11:4] = BIAS[30:23] */
     return (bits11_4 << 4) | (bit3 << 3) | bits2_0;
 }
-
-/* Sub-columns of a fixed-point accumulator that a convert reads. */
-#define HMX_SUBCOL_BOTH 0
-#define HMX_SUBCOL_LOW  1
-#define HMX_SUBCOL_HIGH 2
 
 #endif /* HEXAGON_HMX_STATE_H */

@@ -319,6 +319,32 @@
                                       1, 1)))
 
 /*
+ * M8_cvt_rs_{ub,ub_sc0,ub_sc1} - trigger the deferred FXP convert.
+ * Rs32 carries the convert controls and is only read.
+ */
+#define fGEN_TCG_M8_cvt_rs_ub(SHORTCODE) \
+    gen_helper_hmx_cvt_rs(tcg_env, RsV, tcg_constant_i32(HMX_CVT_RS_UB))
+#define fGEN_TCG_M8_cvt_rs_ub_sc0(SHORTCODE) \
+    gen_helper_hmx_cvt_rs(tcg_env, RsV, \
+        tcg_constant_i32(HMX_CVT_RS_UB_SC0))
+#define fGEN_TCG_M8_cvt_rs_ub_sc1(SHORTCODE) \
+    gen_helper_hmx_cvt_rs(tcg_env, RsV, \
+        tcg_constant_i32(HMX_CVT_RS_UB_SC1))
+
+/*
+ * M8_mxmem[_cm][_deep] - store the deferred convert pipeline's output
+ * (see gen_hmx_cvt_store()).
+ */
+#define fGEN_TCG_M8_mxmem(SHORTCODE) \
+    gen_hmx_cvt_store(ctx, RsV, RtV, HMX_CVTST_NORMAL, HMX_CVTST_AGE0)
+#define fGEN_TCG_M8_mxmem_deep(SHORTCODE) \
+    gen_hmx_cvt_store(ctx, RsV, RtV, HMX_CVTST_NORMAL, HMX_CVTST_AGE1)
+#define fGEN_TCG_M8_mxmem_cm(SHORTCODE) \
+    gen_hmx_cvt_store(ctx, RsV, RtV, HMX_CVTST_CM, HMX_CVTST_AGE0)
+#define fGEN_TCG_M8_mxmem_cm_deep(SHORTCODE) \
+    gen_hmx_cvt_store(ctx, RsV, RtV, HMX_CVTST_CM, HMX_CVTST_AGE1)
+
+/*
  * M8_mxcvt{b,a}[_sat]_uh[_r] - legacy UH (2x1) convert-and-store:
  * combines adjacent spatial pairs into one 16-bit value via
  * hmx_u16_cvt(). b=BEFORE(LEFT), a=AFTER(RIGHT) direction, same
@@ -394,5 +420,26 @@
     gen_helper_hmx_cvt_transfer(tcg_env, RsV, RtV, \
         tcg_constant_i32(HMX_PACK_CVT(HMX_CVT_RIGHT, HMX_CVT_FMT_UH2X2, \
                                       1, 1)))
+
+/*
+ * M8_cvt_rs_uh_2x1 / M8_cvt_rs_uh_2x2 - trigger the deferred UH/UH2X2
+ * convert, same shape as M8_cvt_rs_ub above.
+ */
+#define fGEN_TCG_M8_cvt_rs_uh_2x1(SHORTCODE) \
+    gen_helper_hmx_cvt_rs(tcg_env, RsV, \
+        tcg_constant_i32(HMX_CVT_RS_UH_2X1))
+#define fGEN_TCG_M8_cvt_rs_uh_2x1_sc0(SHORTCODE) \
+    gen_helper_hmx_cvt_rs(tcg_env, RsV, \
+        tcg_constant_i32(HMX_CVT_RS_UH_2X1_SC0))
+#define fGEN_TCG_M8_cvt_rs_uh_2x1_sc1(SHORTCODE) \
+    gen_helper_hmx_cvt_rs(tcg_env, RsV, \
+        tcg_constant_i32(HMX_CVT_RS_UH_2X1_SC1))
+#define fGEN_TCG_M8_cvt_rs_uh_2x2(SHORTCODE) \
+    gen_helper_hmx_cvt_rs(tcg_env, RsV, \
+        tcg_constant_i32(HMX_CVT_RS_UH_2X2))
+
+/* The 2x2 store writes one output channel per pair. */
+#define fGEN_TCG_M8_mxmem_2x2(SHORTCODE) \
+    gen_hmx_cvt_store(ctx, RsV, RtV, HMX_CVTST_2X2, HMX_CVTST_AGE0)
 
 #endif /* HEXAGON_GEN_TCG_HMX_H */

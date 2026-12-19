@@ -121,6 +121,12 @@ void HELPER(hmx_check_bias)(CPUHexagonState *env, uint32_t rs, uint32_t store)
     hmx_check_vtcm(env, rs, rs, store ? MMU_DATA_STORE : MMU_DATA_LOAD,
                    0, GETPC());
 }
+
+void HELPER(hmx_check_cvt_store)(CPUHexagonState *env, uint32_t rs, uint32_t rt)
+{
+    hmx_check_vtcm(env, rs, hmx_range_end(rs, rt, HMX_ACT_CROUTON_SIZE),
+                   MMU_DATA_STORE, 0, GETPC());
+}
 #endif
 
 /*
@@ -1133,6 +1139,41 @@ static int64_t hmx_fxp_acc_value(const HmxConfig *hmx_cfg,
 }
 
 /*
+ * Apply the deferred pipeline aging (cvt_fxp_pending*): both the legacy
+ * HELPER(hmx_cvt_transfer) convert+store path and the non-legacy
+ * cvt_rs + mxmem(...)=cvt pair flush through here; see
+ * HELPER(hmx_commit_packet) for the packet-boundary flush.
+ */
+static void hmx_flush_cvt_fxp(HmxState *hmx)
+{
+    if (!hmx->cvt_fxp_pending) {
+        return;
+    }
+    if (hmx->cvt_fxp_pending_age) {
+        hmx->cvt_fxp[2] = hmx->cvt_fxp[1];
+        hmx->cvt_fxp[1] = hmx->cvt_fxp[0];
+    }
+    hmx->cvt_fxp[0] = hmx->cvt_future_fxp;
+    hmx->cvt_fxp_pending = 0;
+    hmx->cvt_fxp_pending_age = 0;
+}
+
+/*
+ * Apply a deferred accumulator clear+flip.  A convert touches only the
+ * accumulator of its own type.
+ */
+static void hmx_flush_acc_clear(CPUHexagonState *env, HmxState *hmx)
+{
+    int set = hmx->cvt_acc_clear_set;
+
+    if (hmx->cvt_acc_clear_pending == HMX_ACC_CLEAR_FXP) {
+        memset(&hmx->acc[set].fxp_primary, 0, sizeof(HmxAccFxp));
+        hmx->current_acc_set = set ^ 1;
+    }
+    hmx->cvt_acc_clear_pending = 0;
+}
+
+/*
  * The fixed-point convert before v73.  A bias register holds an exponent, a
  * 10-bit scale fraction and a rounding bit in its low word and the input bias
  * in its high word; the shape, output bias and extra scale bits of later
@@ -1186,7 +1227,9 @@ static inline int hmx_2x2_channel(int o)
  * M8_mxcvt{l,r}[_dm]_[sat_]ub[_r] / M8_mxcvt{b,a}[_sat]_uh[_r] - legacy
  * convert-and-store: convert the current FXP accumulator to bytes (UB)
  * or halfwords (UH, combining adjacent spatial pairs) and store them
- * to VTCM in one instruction.  UH2X2 combines 2x2
+ * to VTCM in one instruction (as opposed to the newer cvt_rs +
+ * mxmem(...)=cvt pair, which defers the store -- see
+ * hmx_flush_cvt_fxp()). UH2X2 combines 2x2
  * spatial+channel blocks via hmx_u16x16_cvt(), with scale/output-bias
  * concatenated from two adjacent bias registers rather than UH's
  * single one.
@@ -1207,6 +1250,9 @@ void HELPER(hmx_cvt_transfer)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
 
     hmx_check_vtcm(env, rs, hmx_range_end(rs, rt, HMX_ACT_CROUTON_SIZE),
                    MMU_DATA_STORE, 0, ra);
+
+    hmx_flush_cvt_fxp(hmx);
+    hmx_flush_acc_clear(env, hmx);
 
     /* Legacy: always use bias set 0, no control bits from Rs. */
     uint32_t bias_set = 0;
@@ -1427,4 +1473,346 @@ void HELPER(hmx_cvt_transfer)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
         }
         hmx->current_acc_set ^= 1;
     }
+}
+
+/*
+ * Non-legacy FXP convert: acc -> cvt_future_fxp (deferred; not stored to
+ * memory here -- see HELPER(hmx_cvt_rs) and gen_hmx_cvt_store()).
+ *
+ * Rs bitfield (convert control, read by HELPER(hmx_cvt_rs)):
+ *   [0]   acc_clear: 0=clear acc, 1=retain
+ *   [1]   relu: 0=apply ReLU (clip negatives), 1=no ReLU (active-low)
+ *   [3:2] fb_dst: feedback destination (0=none, 1=out_bias, 2=scale)
+ *   [4]   fb_limit: feedback limit mode
+ *   [13:12] bias_sel
+ */
+static void hmx_fxp_convert(const HmxConfig *hmx_cfg, HmxState *hmx,
+                            int acc_set, int subcol, int relu,
+                            int bias_set, int fb_dst, int fb_limit,
+                            uint32_t cur_pc)
+{
+    HmxAccFxp *acc = &hmx->acc[acc_set & 1].fxp_primary;
+
+    /*
+     * Deferred pipeline aging (matching the reference's commit_regs):
+     *
+     * fb=0 sets cvt_advance=0 (age), fb!=0 sets cvt_advance=1 (don't
+     * age). When fb=0 and fb!=0 both occur for the same PC (the same
+     * packet), the fb!=0 pass suppresses the aging fb=0 requested.
+     *
+     * The age+copy itself is deferred until the next consumer (store
+     * or the next fb=0 convert) needs the committed data -- see
+     * hmx_flush_cvt_fxp().
+     */
+    if (fb_dst == 0) {
+        hmx_flush_cvt_fxp(hmx);
+        hmx->cvt_fxp_pending = 1;
+        hmx->cvt_fxp_pending_age = 1;
+        hmx->cvt_fxp_pending_pc = cur_pc;
+    } else {
+        if (hmx->cvt_fxp_pending && cur_pc == hmx->cvt_fxp_pending_pc) {
+            hmx->cvt_fxp_pending_age = 0;
+        } else {
+            hmx_flush_cvt_fxp(hmx);
+            hmx->cvt_fxp_pending = 1;
+            hmx->cvt_fxp_pending_age = 0;
+            hmx->cvt_fxp_pending_pc = cur_pc;
+        }
+    }
+
+    /* Feedback reads from the working buffer (cvt_future_fxp). */
+    HmxCvtStateFxp *feedback_buf = &hmx->cvt_future_fxp;
+
+    int32_t  bias_input[HMX_OUTPUT_CHANNELS];
+    int16_t  bias_exp[HMX_OUTPUT_CHANNELS];
+    int16_t  bias_shape[HMX_OUTPUT_CHANNELS];
+    int16_t  bias_scale[HMX_OUTPUT_CHANNELS];
+    uint16_t bias_out[HMX_OUTPUT_CHANNELS];
+
+    for (int o = 0; o < hmx_cfg->mx_cols; o++) {
+        uint64_t raw = hmx->bias_raw[bias_set][o];
+        bias_input[o] = hmx_bias_input_bias(raw);
+        /* :sc0 and :sc1 add bias >> 4 to the sub-column itself */
+        if (subcol != HMX_SUBCOL_BOTH) {
+            bias_input[o] &= ~0xf;
+        }
+        bias_exp[o]   = (int16_t)hmx_bias_exponent(raw);
+        bias_shape[o] = (int16_t)hmx_bias_shape(raw);
+        bias_scale[o] = (int16_t)hmx_bias_scale(raw);
+        bias_out[o]   = hmx_bias_output_bias_unsigned(raw);
+    }
+
+    HmxCvtStateFxp *cvt_out = &hmx->cvt_future_fxp;
+
+    for (int s = 0; s < (int)hmx_cfg->mx_rows; s++) {
+        for (int o = 0; o < hmx_cfg->mx_cols; o++) {
+            int64_t acc_combined = hmx_fxp_acc_value(hmx_cfg, acc, s, o, subcol);
+            int16_t scale = bias_scale[o];
+            uint16_t out_bias = bias_out[o];
+
+            if (fb_dst != 0) {
+                uint16_t fb = feedback_buf->data[s][o];
+                if (fb_dst == 1) {
+                    out_bias = fb_limit ? (out_bias > fb ? out_bias : fb)
+                                        : (out_bias > fb ? fb : out_bias);
+                } else if (fb_dst == 2) {
+                    int16_t fb16 = (int16_t)fb;
+                    scale = fb_limit ? (scale > fb16 ? scale : fb16)
+                                     : (scale > fb16 ? fb16 : scale);
+                }
+            }
+
+            uint32_t result = hmx_u8_cvt(
+                acc_combined, bias_input[o], bias_exp[o],
+                bias_shape[o], scale, out_bias,
+                /* sat */ relu, /* legacy */ 0);
+
+            cvt_out->data[s][o] = (uint16_t)result;
+        }
+    }
+}
+
+/*
+ * Non-legacy UH (2x1) convert: acc -> cvt_future_fxp, combining
+ * adjacent spatial pairs via hmx_u16_cvt(). Same deferred-pipeline
+ * aging as hmx_fxp_convert(); see that function's comment.
+ */
+static void hmx_fxp_convert_2x1(const HmxConfig *hmx_cfg, HmxState *hmx,
+                                int acc_set, int subcol, int relu,
+                                int bias_set, int fb_dst, int extra_8bit,
+                                bool extra_scale, uint32_t cur_pc)
+{
+    HmxAccFxp *acc = &hmx->acc[acc_set & 1].fxp_primary;
+
+    if (fb_dst == 0) {
+        hmx_flush_cvt_fxp(hmx);
+        hmx->cvt_fxp_pending = 1;
+        hmx->cvt_fxp_pending_age = 1;
+        hmx->cvt_fxp_pending_pc = cur_pc;
+    } else {
+        if (hmx->cvt_fxp_pending && cur_pc == hmx->cvt_fxp_pending_pc) {
+            hmx->cvt_fxp_pending_age = 0;
+        } else {
+            hmx_flush_cvt_fxp(hmx);
+            hmx->cvt_fxp_pending = 1;
+            hmx->cvt_fxp_pending_age = 0;
+            hmx->cvt_fxp_pending_pc = cur_pc;
+        }
+    }
+
+    int32_t  bias_input[HMX_OUTPUT_CHANNELS];
+    int16_t  bias_exp[HMX_OUTPUT_CHANNELS];
+    int16_t  bias_shape[HMX_OUTPUT_CHANNELS];
+    int16_t  bias_scale[HMX_OUTPUT_CHANNELS];
+    uint16_t bias_rnd[HMX_OUTPUT_CHANNELS];
+
+    for (int o = 0; o < hmx_cfg->mx_cols; o++) {
+        uint64_t raw = hmx->bias_raw[bias_set][o];
+        bias_input[o] = hmx_bias_input_bias(raw);
+        bias_exp[o]   = (int16_t)hmx_bias_exponent(raw);
+        bias_shape[o] = (int16_t)hmx_bias_shape(raw);
+        bias_scale[o] = (int16_t)hmx_bias_scale(raw);
+        /* UH 2x1 uses rnd_bit (BIAS[22]) instead of the full out_bias. */
+        bias_rnd[o] = (raw >> 22) & 1;
+    }
+
+    HmxCvtStateFxp *cvt_out = &hmx->cvt_future_fxp;
+
+    for (int s = 0; s < (int)hmx_cfg->mx_rows; s += 2) {
+        for (int o = 0; o < hmx_cfg->mx_cols; o++) {
+            int64_t acc_ll = hmx_fxp_acc_value(hmx_cfg, acc, s, o, subcol);
+            int64_t acc_hl = hmx_fxp_acc_value(hmx_cfg, acc, s + 1, o, subcol);
+            uint32_t poly_scale = hmx_u16_scale(bias_scale[o],
+                                                hmx->bias_raw[bias_set][o],
+                                                extra_scale);
+
+            uint32_t result = hmx_u16_cvt(
+                acc_hl, acc_ll, bias_input[o], bias_exp[o],
+                bias_shape[o], poly_scale, bias_rnd[o],
+                /* sat */ relu, /* legacy */ 0,
+                /* has_feedback */ 0, /* has_extra_acc_bits */ extra_8bit);
+
+            result >>= 4;
+            cvt_out->data[s][o] = hmx_cvt_out_lo(result);
+            cvt_out->data[s + 1][o] = hmx_cvt_out_hi(result);
+        }
+    }
+}
+
+/*
+ * Non-legacy UH2X2 convert: acc -> cvt_future_fxp, combining 2x2
+ * spatial+channel blocks via hmx_u16x16_cvt(). Same deferred-pipeline
+ * aging as hmx_fxp_convert().
+ *
+ * ch_sel (cvt Rs[10:9]) selects which output channel of each 2x2
+ * block the 16-bit result lands in, and which accumulators feed the
+ * convert: ch_sel==2 shifts the "low" pair's accumulators into the
+ * "high" (odd-channel) slot instead of using the real odd-channel
+ * accumulators; any ch_sel != 3 zeroes the low-channel accumulators
+ * before combining.
+ */
+static void hmx_fxp_convert_2x2(const HmxConfig *hmx_cfg, HmxState *hmx,
+                                int acc_set, int relu,
+                                int bias_set, int fb_dst, int ch_sel,
+                                uint32_t cur_pc)
+{
+    HmxAccFxp *acc = &hmx->acc[acc_set & 1].fxp_primary;
+    int output_adjust = (ch_sel == 2) ? 0 : 1;
+
+    if (fb_dst == 0) {
+        hmx_flush_cvt_fxp(hmx);
+        hmx->cvt_fxp_pending = 1;
+        hmx->cvt_fxp_pending_age = 1;
+        hmx->cvt_fxp_pending_pc = cur_pc;
+    } else {
+        if (hmx->cvt_fxp_pending && cur_pc == hmx->cvt_fxp_pending_pc) {
+            hmx->cvt_fxp_pending_age = 0;
+        } else {
+            hmx_flush_cvt_fxp(hmx);
+            hmx->cvt_fxp_pending = 1;
+            hmx->cvt_fxp_pending_age = 0;
+            hmx->cvt_fxp_pending_pc = cur_pc;
+        }
+    }
+
+    HmxCvtStateFxp *cvt_out = &hmx->cvt_future_fxp;
+
+    for (int s = 0; s < (int)hmx_cfg->mx_rows; s += 2) {
+        for (int o = 0; o < hmx_cfg->mx_cols; o += 2) {
+            uint64_t raw_lo = hmx->bias_raw[bias_set][o];
+            uint64_t raw_hi = hmx->bias_raw[bias_set][o + 1];
+
+            int32_t input_bias = hmx_bias_input_bias(raw_lo);
+            int16_t exp = (int16_t)hmx_bias_exponent(raw_lo);
+            int16_t shape = (int16_t)hmx_bias_shape(raw_lo);
+
+            uint32_t sig_lo = hmx_bias_scale(raw_lo);
+            uint32_t sigmsb_hi = !((raw_hi >> 16) & 1);
+            uint32_t sig_hi = raw_hi & 0x3FF;
+            uint32_t scale = (((sigmsb_hi << 10) | sig_hi) << 11) |
+                             (sig_lo & 0x7FF);
+
+            uint32_t bias1_hi = (raw_hi >> 23) & 0xFF;
+            int32_t bias_lo_val = hmx_bias_output_bias(raw_lo);
+            uint32_t out_bias = (uint32_t)((bias1_hi << 12) +
+                                (bias_lo_val & 0xFFF));
+
+            int64_t bias48 = (int64_t)input_bias << 16;
+
+            int64_t acc_ll = hmx_fxp_acc_value(hmx_cfg, acc, s, o,
+                                                HMX_SUBCOL_BOTH);
+            int64_t acc_hl = hmx_fxp_acc_value(hmx_cfg, acc, s + 1, o,
+                                                HMX_SUBCOL_BOTH);
+            int64_t acc_lh = hmx_fxp_acc_value(hmx_cfg, acc, s, o + 1,
+                                                HMX_SUBCOL_BOTH);
+            int64_t acc_hh = hmx_fxp_acc_value(hmx_cfg, acc, s + 1, o + 1,
+                                                HMX_SUBCOL_BOTH);
+
+            if (ch_sel != 3) {
+                if (ch_sel == 2) {
+                    acc_lh = acc_ll;
+                    acc_hh = acc_hl;
+                }
+                acc_ll = 0;
+                acc_hl = 0;
+            }
+
+            uint32_t result = hmx_u16x16_cvt(
+                acc_hh, acc_hl, acc_lh, acc_ll,
+                bias48, exp, shape, scale, out_bias,
+                /* sat */ relu, /* legacy */ 0);
+
+            result >>= 4;
+            cvt_out->data[s][o + output_adjust] = hmx_cvt_out_lo(result);
+            cvt_out->data[s + 1][o + output_adjust] = hmx_cvt_out_hi(result);
+            if (!fb_dst) {
+                cvt_out->data[s][o + !output_adjust] = 0;
+                cvt_out->data[s + 1][o + !output_adjust] = 0;
+            }
+        }
+    }
+}
+
+/*
+ * M8_cvt_rs_{ub,uh_2x1}[_sc0,_sc1] and uh_2x2 - trigger the deferred FXP
+ * convert (acc -> cvt_future_fxp, see hmx_fxp_convert()/
+ * hmx_fxp_convert_2x1()/hmx_fxp_convert_2x2()).  The converted data isn't
+ * read back through a GPR, it's read back from memory by a later
+ * gen_hmx_cvt_store() (M8_mxmem/M8_mxmem_deep/M8_mxmem_2x2).
+ */
+void HELPER(hmx_cvt_rs)(CPUHexagonState *env, uint32_t rs, uint32_t type)
+{
+    HmxState *hmx = env->hmx_state;
+    int relu = !((rs >> 1) & 1);
+    int bias_sel = (rs >> 12) & 0x3;
+    int fb_dst = (rs >> 2) & 0x3;
+    int fb_limit = (rs >> 4) & 0x1;
+    int acc_clear = !(rs & 1);
+    uint32_t cur_pc = env->gpr[HEX_REG_PC];
+    const HmxConfig *hmx_cfg = hmx_cfg_from_env(env);
+
+    if (hmx_cpu_version(env) < HEX_VER_V75) {
+        bias_sel = 0;
+    }
+
+    switch (type) {
+    case HMX_CVT_RS_UB:
+    case HMX_CVT_RS_UB_SC0:
+    case HMX_CVT_RS_UB_SC1:
+        hmx_fxp_convert(hmx_cfg, hmx, hmx->current_acc_set,
+                        type == HMX_CVT_RS_UB_SC0 ? HMX_SUBCOL_LOW :
+                        type == HMX_CVT_RS_UB_SC1 ? HMX_SUBCOL_HIGH :
+                        HMX_SUBCOL_BOTH,
+                        relu, bias_sel, fb_dst, fb_limit, cur_pc);
+        if (acc_clear) {
+            hmx->cvt_acc_clear_pending = HMX_ACC_CLEAR_FXP;
+            hmx->cvt_acc_clear_set = hmx->current_acc_set;
+        }
+        return;
+    case HMX_CVT_RS_UH_2X1:
+    case HMX_CVT_RS_UH_2X1_SC0:
+    case HMX_CVT_RS_UH_2X1_SC1:
+        /* Rs[5]: extra_8bit_acc, see hmx_u16_cvt(). */
+        hmx_fxp_convert_2x1(hmx_cfg, hmx, hmx->current_acc_set,
+                            type == HMX_CVT_RS_UH_2X1_SC0 ? HMX_SUBCOL_LOW :
+                            type == HMX_CVT_RS_UH_2X1_SC1 ? HMX_SUBCOL_HIGH :
+                            HMX_SUBCOL_BOTH,
+                            relu,
+                            bias_sel, fb_dst,
+                            ((rs >> 5) & 1) || type != HMX_CVT_RS_UH_2X1,
+                            hmx_cpu_version(env) >= HEX_VER_V85, cur_pc);
+        if (acc_clear) {
+            hmx->cvt_acc_clear_pending = HMX_ACC_CLEAR_FXP;
+            hmx->cvt_acc_clear_set = hmx->current_acc_set;
+        }
+        return;
+    case HMX_CVT_RS_UH_2X2:
+    {
+        /* Rs[10:9]: ch_sel, see hmx_fxp_convert_2x2(). */
+        int ch_sel = (rs >> 9) & 0x3;
+        hmx_fxp_convert_2x2(hmx_cfg, hmx, hmx->current_acc_set, relu,
+                            bias_sel, fb_dst, ch_sel, cur_pc);
+        if (acc_clear) {
+            hmx->cvt_acc_clear_pending = HMX_ACC_CLEAR_FXP;
+            hmx->cvt_acc_clear_set = hmx->current_acc_set;
+        }
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+/*
+ * M8_commit_packet's HMX half: flush the deferred convert pipeline and
+ * any deferred accumulator clear at the end of every packet that has
+ * an HMX instruction (see translate.c's gen_commit_packet()). Mirrors
+ * the reference's commit_regs + commit_mem.
+ */
+void HELPER(hmx_commit_packet)(CPUHexagonState *env)
+{
+    HmxState *hmx = env->hmx_state;
+
+    hmx_flush_cvt_fxp(hmx);
+    hmx_flush_acc_clear(env, hmx);
 }

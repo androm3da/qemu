@@ -151,6 +151,7 @@ static const VMStateDescription vmstate_hmx_regs = {
         VMSTATE_INT32(mac_cycle_limit, HmxState),
         VMSTATE_UINT32(cvt_fxp_pending, HmxState),
         VMSTATE_UINT32(cvt_fxp_pending_age, HmxState),
+        VMSTATE_UINT32_V(cvt_fxp_pending_pc, HmxState, 2),
         VMSTATE_UINT32(cvt_acc_clear_pending, HmxState),
         VMSTATE_UINT32(cvt_acc_clear_set, HmxState),
         VMSTATE_BOOL_V(act_fault, HmxState, 3),

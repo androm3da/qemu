@@ -90,5 +90,8 @@ void gen_hmx_accshl(void);
 void gen_hmx_bias(DisasContext *ctx, TCGv_i32 rs, bool store, bool wide);
 void gen_hmx_fxp(DisasContext *ctx, TCGv_i32 rs, TCGv_i32 rt,
                  uint32_t params);
+void gen_hmx_commit(void);
+void gen_hmx_cvt_store(DisasContext *ctx, TCGv_i32 rs, TCGv_i32 rt,
+                       int fmt, int age);
 
 #endif

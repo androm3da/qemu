@@ -484,6 +484,7 @@ static bool pkt_ends_tb(Packet *pkt)
     return false;
 }
 
+
 /*
  * True when the PC has to be preloaded with the address of the next packet
  * before the packet runs: either a conditional change-of-flow leaves it
@@ -1095,6 +1096,7 @@ static void gen_greg_writes(DisasContext *ctx)
     }
 }
 
+
 static void gen_sreg_writes(DisasContext *ctx)
 {
     int i;
@@ -1587,6 +1589,9 @@ static void gen_commit_packet(DisasContext *ctx)
     }
     if (ctx->pkt.pkt_has_hlx) {
         gen_commit_hlx(ctx);
+    }
+    if (ctx->pkt.pkt_has_hmx) {
+        gen_hmx_commit();
     }
 #ifndef CONFIG_USER_ONLY
     update_pmu_counters(ctx);
