@@ -196,6 +196,7 @@ DEF_HELPER_3(hmx_check_bias, void, env, i32, i32)
 DEF_HELPER_3(hmx_check_cvt_store, void, env, i32, i32)
 #endif
 DEF_HELPER_4(hmx_act_load, void, env, i32, i32, i32)
+DEF_HELPER_4(hmx_act_f8, ptr, env, i32, i32, i32)
 DEF_HELPER_4(hmx_fxp_begin, ptr, env, i32, i32, i32)
 DEF_HELPER_1(hmx_fxp_load_tap, i32, env)
 DEF_HELPER_4(hmx_cvt_transfer, void, env, i32, i32, i32)

@@ -226,7 +226,7 @@ static void hmx_compute_act_params(const HmxConfig *hmx_cfg,
 {
     int format_offset = (act_fmt == HMX_ACT_FMT_SM) ? 2 : 0;
     uint32_t ch_mask = (hmx_cfg->mx_cols - 1) << format_offset;
-    int is_flt = (act_type == HMX_ACT_HF);
+    int is_flt = (act_type == HMX_ACT_HF) || (act_type == HMX_ACT_F8);
 
     hmx->format_offset = format_offset;
     hmx->dY = rt & ~2047;  /* offset to second activation crouton */
@@ -458,18 +458,29 @@ static void hmx_ld_bytes(CPUHexagonState *env, uint32_t addr, uint8_t *dst,
     }
 }
 
+/* In SM layout each little-endian halfword holds two FP8 activations. */
+static void hmx_expand_f8(uint8_t *buf, unsigned odd)
+{
+    for (int i = 0; i < HMX_ACT_CROUTON_SIZE; i += 2) {
+        unsigned f8 = buf[i + odd];
+        uint16_t hf = f8 == 0x80 ? 0xfe00 :
+                      ((f8 & 0x80) << 8) | ((f8 & 0x7f) << 7);
+
+        stw_le_p(buf + i, hf);
+    }
+}
+
 /*
- * M8_mxmem*_act_* - load an activation crouton (or two, for multi-tap Y
- * convolution) into HmxState.act_buffer and latch the parameters the
- * subsequent weight-multiply instruction needs.
+ * Return the last crouton loaded. Expand the first before accessing the
+ * second so a fault leaves the first crouton in its architectural form.
  */
-void HELPER(hmx_act_load)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
-                          uint32_t params)
+static uint8_t *hmx_load_act(CPUHexagonState *env, uint32_t rs, uint32_t rt,
+                             uint32_t params, uintptr_t ra)
 {
     HmxState *hmx = env->hmx_state;
     int act_type = HMX_UNPACK_ACT_TYPE(params);
     int act_fmt = HMX_UNPACK_ACT_FMT(params);
-    uintptr_t ra = GETPC();
+    uint8_t *buf = hmx->act_buffer;
 
     /* 2KB-aligned base address */
     uint32_t base_addr = rs & 0xFFFFF800;
@@ -490,11 +501,17 @@ void HELPER(hmx_act_load)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
         }
 #endif
         /* The weight load raises, reporting both addresses. */
-        return;
+        return NULL;
     }
 
     /* The budget of an FXP multiply: one per weight vector. */
     hmx->mac_cycle_limit = 512;
+
+    /*
+     * FP8 odd-byte select: Rs[0] picks the even (0) or odd (1) byte of
+     * each 16-bit activation word for F8 expansion.
+     */
+    hmx->is_f8_odd = (act_type == HMX_ACT_F8) ? (rs & 1) : 0;
 
     /* Compute multi-tap convolution parameters */
     int act_mod = HMX_UNPACK_ACT_MOD(params);
@@ -508,19 +525,32 @@ void HELPER(hmx_act_load)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
     int need_second = (hmx->blocks == 1) &&
         ((hmx->y_stop != hmx->y_start) || (hmx->y_start != 0));
 
-    switch (act_type) {
-    case HMX_ACT_UB:
-    case HMX_ACT_HF:
-        /* Load 2KB crouton using 32-bit word loads. */
-        hmx_ld_bytes(env, base_addr, hmx->act_buffer,
-                     HMX_ACT_CROUTON_SIZE, NULL, ra);
-        if (need_second) {
-            uint32_t addr2 = base_addr + hmx->dY;
-            hmx_ld_bytes(env, addr2, hmx->act_buffer + HMX_ACT_CROUTON_SIZE,
-                     HMX_ACT_CROUTON_SIZE, NULL, ra);
+    hmx_ld_bytes(env, base_addr, buf, HMX_ACT_CROUTON_SIZE, NULL, ra);
+    if (need_second) {
+        if (act_type == HMX_ACT_F8) {
+            hmx_expand_f8(buf, hmx->is_f8_odd);
         }
-        break;
+        buf += HMX_ACT_CROUTON_SIZE;
+        hmx_ld_bytes(env, base_addr + hmx->dY, buf, HMX_ACT_CROUTON_SIZE,
+                     NULL, ra);
     }
+    return buf;
+}
+
+void HELPER(hmx_act_load)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
+                          uint32_t params)
+{
+    uint8_t *buf = hmx_load_act(env, rs, rt, params, GETPC());
+
+    if (buf && HMX_UNPACK_ACT_TYPE(params) == HMX_ACT_F8) {
+        hmx_expand_f8(buf, rs & 1);
+    }
+}
+
+void *HELPER(hmx_act_f8)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
+                         uint32_t params)
+{
+    return hmx_load_act(env, rs, rt, params, GETPC());
 }
 
 /*
@@ -584,6 +614,10 @@ static void hmx_reload_act_crouton(CPUHexagonState *env, HmxState *hmx,
 
     hmx_ld_bytes(env, addr, hmx->act_buffer,
                      HMX_ACT_CROUTON_SIZE, undo, ra);
+
+    if (act_type == HMX_ACT_F8) {
+        hmx_expand_f8(hmx->act_buffer, hmx->is_f8_odd);
+    }
 }
 
 /*
@@ -1314,8 +1348,13 @@ static void hmx_matmul_fp_fixed(CPUHexagonState *env, uint32_t rs,
 
 /*
  * Extract one weight column set for the XFP path
- * (hmx_cfg->hmx_fp_uses_xfp): 2 weights per 32-bit word, left as raw
- * FP16/BF16 since hmx_fp_spatial_mac_xfp() does the bit-exact XFP decode.
+ * (hmx_cfg->hmx_fp_uses_xfp): HF (2 weights per 32-bit word) or F8 (4 per
+ * word, expanded to FP16 via the same raw-bit-shift F8->FP16 mapping
+ * HELPER(hmx_act_load) uses for F8 activations). Leaves each result as a
+ * raw FP16/BF16 uint16_t
+ * since hmx_fp_spatial_mac_xfp() decodes through hmx_xfp_decode_fp16()/
+ * hmx_xfp_decode_bf16() instead -- the bit-exact flat XFP decode, not
+ * a host floating-point approximation.
  */
 static void hmx_fp_extract_weights_xfp(
     const uint32_t *wei_words, int sub_idx, int wei_type,
@@ -1323,7 +1362,18 @@ static void hmx_fp_extract_weights_xfp(
 {
     for (int o = 0; o < HMX_OUTPUT_CHANNELS; o++) {
         uint16_t f16;
-        f16 = (wei_words[o] >> (sub_idx * 16)) & 0xFFFF;
+        if (wei_type == HMX_WEI_HF) {
+            f16 = (wei_words[o] >> (sub_idx * 16)) & 0xFFFF;
+        } else {
+            static const int f8_byte_order[4] = { 0, 2, 1, 3 };
+            int byte_pos = f8_byte_order[sub_idx];
+            uint8_t f8 = (wei_words[o] >> (byte_pos * 8)) & 0xFF;
+            if (f8 == 0x80) {
+                f16 = 0xFE00;
+            } else {
+                f16 = ((f8 & 0x80) << 8) | ((f8 & 0x7F) << 7);
+            }
+        }
         if (wei_negate) {
             f16 ^= 0x8000;
         }
@@ -2605,6 +2655,7 @@ void HELPER(hmx_cvt_transfer)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
     }
 }
 
+
 /*
  * Fix up an FP16 result whose exponent field is all-ones (Inf or NaN)
  * per the USR overflow/NaN-propagation mode bits.
@@ -2807,9 +2858,10 @@ typedef struct HmxCvtColState {
     HexagonXfpUsr usr, usr_internal;
     HexagonXfpCvtRs rs;
     uint32_t fp_frac, fp_exp, int_out, frac_out, exp_out;
+    int is_f8;
 } HmxCvtColState;
 
-static void hmx_cvt_col_setup(const HmxConfig *hmx_cfg,
+static void hmx_cvt_col_setup(const HmxConfig *hmx_cfg, int is_f8,
                                HexagonXfpUsr usr, HexagonXfpBias bias,
                                HexagonXfpCvtRs rs, uint32_t fp_frac,
                                uint32_t fp_exp, HmxCvtColState *st)
@@ -2830,6 +2882,7 @@ static void hmx_cvt_col_setup(const HmxConfig *hmx_cfg,
     st->int_out = int_out;
     st->frac_out = frac_out;
     st->exp_out = exp_out;
+    st->is_f8 = is_f8;
 
     uint32_t val_ab = ((uint32_t)bias.acc_bias << 5) |
                        (uint32_t)bias.acc_bias_extra;
@@ -2928,8 +2981,12 @@ static uint32_t hmx_cvt_col_apply(const HmxConfig *hmx_cfg,
     HexagonXfp acc_final = hexagon_xfp_add(hmx_cfg, usr_internal, acc_scaled,
                                             out_bias);
 
-    return hexagon_xfp_to_fp(hmx_cfg, 0, usr, acc_final,
-                             fp_frac + rs.fp_rnd * 4, fp_exp, rs);
+    if (st->is_f8) {
+        return hexagon_xfp_to_fp(hmx_cfg, 1, usr, acc_final, 3, 4, rs);
+    } else {
+        return hexagon_xfp_to_fp(hmx_cfg, 0, usr, acc_final,
+                                  fp_frac + rs.fp_rnd * 4, fp_exp, rs);
+    }
 }
 
 /*
@@ -2953,9 +3010,9 @@ static uint32_t hmx_cvt_col_apply(const HmxConfig *hmx_cfg,
  * code.
  */
 static void hmx_fp_convert_xfp(CPUHexagonState *env, HmxState *hmx,
-                            int acc_set,
+                            int acc_set, int is_f8,
                             int relu, int bias_sel, int maxnorm,
-                            int is_bf16_out,
+                            int fp8_odd_sel, int is_bf16_out,
                             int fb_dst, int fb_limit, int fp_rnd)
 {
     /* See HmxState.cvt_future_fp. */
@@ -3007,7 +3064,7 @@ static void hmx_fp_convert_xfp(CPUHexagonState *env, HmxState *hmx,
         };
 
         HmxCvtColState cvt_st;
-        hmx_cvt_col_setup(hmx_cfg, usr, bias, rs, fp_frac, fp_exp,
+        hmx_cvt_col_setup(hmx_cfg, is_f8, usr, bias, rs, fp_frac, fp_exp,
                           &cvt_st);
 
         for (int s = 0; s < HMX_SPATIAL_DIM_FP; s++) {
@@ -3033,15 +3090,40 @@ static void hmx_fp_convert_xfp(CPUHexagonState *env, HmxState *hmx,
             uint32_t result = hmx_cvt_col_apply(hmx_cfg, &cvt_st, acc,
                                                 cvt_feedback);
 
-            /* Top 16-bit FP value for the legacy HF store path. */
-            uint16_t fp = (uint16_t)((result >> 4) & 0xFFFF);
-            fp = is_bf16_out
-                ? hmx_bf16_fixup(fp, usr.inf_nan_enable,
-                                 usr.nan_propagate, maxnorm)
-                : hmx_fp16_fixup(fp, usr.inf_nan_enable,
-                                 usr.nan_propagate, maxnorm);
-            cvt->data[s][o] = fp;
-            hmx_fp_split_to_fxp(work, s, o, result);
+            if (is_f8) {
+                /*
+                 * cvt_fp holds packed raw F8 bytes.  Store the raw 8-bit
+                 * result in the selected half, preserving the other.
+                 */
+                uint8_t f8 = (uint8_t)(result & 0xFF);
+                uint16_t prev = cvt->data[s][o];
+                if (fp8_odd_sel) {
+                    cvt->data[s][o] = (prev & 0x00FF) | ((uint16_t)f8 << 8);
+                } else {
+                    cvt->data[s][o] = (prev & 0xFF00) | (uint16_t)f8;
+                }
+                /*
+                 * The convert-future half, which the F8 store and the
+                 * feedback read, holds the result <<4 so that >>4 recovers
+                 * the byte; the un-selected half is preserved.
+                 */
+                uint16_t result16 = (uint16_t)((result & 0xFF) << 4);
+                if (fp8_odd_sel) {
+                    work->data[s * 2 + 1][o] = result16;
+                } else {
+                    work->data[s * 2][o] = result16;
+                }
+            } else {
+                /* Top 16-bit FP value for the legacy HF store path. */
+                uint16_t fp = (uint16_t)((result >> 4) & 0xFFFF);
+                fp = is_bf16_out
+                    ? hmx_bf16_fixup(fp, usr.inf_nan_enable,
+                                     usr.nan_propagate, maxnorm)
+                    : hmx_fp16_fixup(fp, usr.inf_nan_enable,
+                                     usr.nan_propagate, maxnorm);
+                cvt->data[s][o] = fp;
+                hmx_fp_split_to_fxp(work, s, o, result);
+            }
         }
     }
     if (work != &hmx->cvt_future_fxp) {
@@ -3328,8 +3410,10 @@ static void hmx_fp_convert_hf(CPUHexagonState *env, HmxState *hmx,
     if (!hmx_cfg_from_env(env)->hmx_fp_en) {
         hmx_fp_convert_none(hmx);
     } else if (hmx_cfg_from_env(env)->hmx_fp_uses_xfp) {
-        hmx_fp_convert_xfp(env, hmx, hmx->current_fp_acc_set, relu, bias_sel,
-                           maxnorm, is_bf16_out, fb_dst, fb_limit, fp_rnd);
+        hmx_fp_convert_xfp(env, hmx, hmx->current_fp_acc_set,
+                           /* is_f8 */ 0, relu, bias_sel, maxnorm,
+                           /* fp8_odd_sel */ 0, is_bf16_out,
+                           fb_dst, fb_limit, fp_rnd);
     } else {
         hmx_fp_convert_fixed(env, hmx, hmx->current_fp_acc_set, relu);
     }
@@ -3342,8 +3426,8 @@ static void hmx_fp_convert_hf(CPUHexagonState *env, HmxState *hmx,
  * read back through a GPR, it's read back from memory by a later
  * gen_hmx_cvt_store() (M8_mxmem/M8_mxmem_deep/M8_mxmem_2x2).
  *
- * HF triggers the FP convert (see hmx_fp_convert_xfp(); cvt_rs does not
- * exist before v73).
+ * HF and F8 trigger the FP convert (see hmx_fp_convert_xfp(); cvt_rs
+ * does not exist before v73).
  */
 void HELPER(hmx_cvt_rs)(CPUHexagonState *env, uint32_t rs, uint32_t type)
 {
@@ -3420,6 +3504,40 @@ void HELPER(hmx_cvt_rs)(CPUHexagonState *env, uint32_t rs, uint32_t type)
         hmx_cvt_pipeline_begin(hmx, fb_dst, cur_pc);
         hmx_fp_convert_hf(env, hmx, relu, bias_sel, maxnorm, is_bf16_out,
                           fb_dst, fb_limit, /* fp_rnd */ (rs >> 8) & 1);
+        if (acc_clear) {
+            hmx->cvt_acc_clear_pending = HMX_ACC_CLEAR_FP;
+            hmx->cvt_acc_clear_set = hmx->current_fp_acc_set;
+        }
+        return;
+    }
+    case HMX_CVT_RS_F8:
+    {
+        /*
+         * Rs[6]: maxnorm. Rs[8]: fp_rnd. Rs[11]: fp8_odd_sel (which
+         * byte of each halfword this call writes).
+         * fb_dst/fb_limit: relaxed-precision convert feedback.
+         *
+         * F8 is v81-only (tag_rev_info.c.inc) and v81 uses the
+         * XFP path, so there is no other F8 convert (hmx_config.c
+         * checks both against mx_fp8_en).
+         *
+         * The result goes into the same pipeline as the other converts,
+         * which keeps the byte this call does not write.
+         */
+        int maxnorm = (rs >> 6) & 1;
+        int fp8_odd_sel = (rs >> 11) & 1;
+        int fp_rnd = (rs >> 8) & 1;
+        g_assert(hmx_cfg->mx_fp8_en);
+        hmx_cvt_pipeline_begin(hmx, fb_dst, cur_pc);
+        hmx->cvt_fp[2] = hmx->cvt_fp[1];
+        hmx->cvt_fp[1] = hmx->cvt_fp[0];
+        hmx_fp_convert_xfp(env, hmx, hmx->current_fp_acc_set,
+                           /* is_f8 */ 1, relu, bias_sel, maxnorm,
+                           fp8_odd_sel, /* is_bf16_out */ 0,
+                           fb_dst, fb_limit, fp_rnd);
+        if (!hmx_cfg->hmx_fp_en) {
+            hmx_fp_convert_none(hmx);
+        }
         if (acc_clear) {
             hmx->cvt_acc_clear_pending = HMX_ACC_CLEAR_FP;
             hmx->cvt_acc_clear_set = hmx->current_fp_acc_set;

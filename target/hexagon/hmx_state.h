@@ -323,6 +323,7 @@ static inline int hmx_compute_indices(int start, int stop, int inc,
 
 /* Weight types for matmul_fp (bits 7:0) */
 #define HMX_WEI_HF     0
+#define HMX_WEI_F8     1
 
 /* Memory access modifier (bits 15:8) */
 #define HMX_MOD_NORMAL  0
@@ -335,6 +336,7 @@ static inline int hmx_compute_indices(int start, int stop, int inc,
 /* Activation type (bits 3:0 of act_load params) */
 #define HMX_ACT_UB     0
 #define HMX_ACT_HF     1
+#define HMX_ACT_F8     2
 
 /* Activation format (bit 4 of act_load params) */
 #define HMX_ACT_FMT_SM  0
@@ -368,6 +370,7 @@ static inline int hmx_compute_indices(int start, int stop, int inc,
 #define HMX_CVTST_NORMAL   0
 #define HMX_CVTST_CM       1
 #define HMX_CVTST_2X2      2
+#define HMX_CVTST_F8       3
 
 /* Deferred convert store age */
 #define HMX_CVTST_AGE0     0
@@ -380,6 +383,7 @@ static inline int hmx_compute_indices(int start, int stop, int inc,
 #define HMX_CVT_RS_UH_2X1  3
 #define HMX_CVT_RS_UH_2X2  4
 #define HMX_CVT_RS_HF      5
+#define HMX_CVT_RS_F8      6
 #define HMX_CVT_RS_UH_2X1_SC0 8
 #define HMX_CVT_RS_UH_2X1_SC1 9
 

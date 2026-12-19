@@ -112,8 +112,6 @@
 
 /*
  * M8_mxmem*_act_{ub,hf,f8} - activation load, all formats/modifiers.
- * HELPER(hmx_act_load) already handles every type/format/modifier
- * combination, so these are all straightforward.
  */
 #define fGEN_TCG_M8_mxmem_sm_act_ub(SHORTCODE) \
     gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
@@ -151,6 +149,21 @@
     gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
         tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_HF, HMX_ACT_FMT_SM, \
                                       HMX_ACT_BLK_D)))
+#define fGEN_TCG_M8_mxmem_blk_sm_act_f8(SHORTCODE) \
+    gen_hmx_act_f8(RsV, RtV, HMX_ACT_PARAMS(HMX_ACT_F8, HMX_ACT_FMT_SM, \
+                                            HMX_ACT_BLK))
+#define fGEN_TCG_M8_mxmem_sm_act_f8(SHORTCODE) \
+    gen_hmx_act_f8(RsV, RtV, HMX_ACT_PARAMS(HMX_ACT_F8, HMX_ACT_FMT_SM, \
+                                            HMX_ACT_NOBLK))
+#define fGEN_TCG_M8_mxmemu_blk_sm_act_f8(SHORTCODE) \
+    gen_hmx_act_f8(RsV, RtV, HMX_ACT_PARAMS(HMX_ACT_F8, HMX_ACT_FMT_SM, \
+                                            HMX_ACT_BLK_U))
+#define fGEN_TCG_M8_mxmems_blk_sm_act_f8(SHORTCODE) \
+    gen_hmx_act_f8(RsV, RtV, HMX_ACT_PARAMS(HMX_ACT_F8, HMX_ACT_FMT_SM, \
+                                            HMX_ACT_BLK_S))
+#define fGEN_TCG_M8_mxmemd_blk_sm_act_f8(SHORTCODE) \
+    gen_hmx_act_f8(RsV, RtV, HMX_ACT_PARAMS(HMX_ACT_F8, HMX_ACT_FMT_SM, \
+                                            HMX_ACT_BLK_D))
 #define fGEN_TCG_M8_mxmem_blk_dm_act_ub(SHORTCODE) \
     gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
         tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_UB, HMX_ACT_FMT_DM, \
@@ -505,6 +518,26 @@
     gen_helper_hmx_cvt_rs(tcg_env, RsV, \
         tcg_constant_i32(HMX_CVT_RS_HF))
 
+/*
+ * M8_cvt_rs_f8 - trigger the FP8 convert (see hmx_fp_convert_xfp()'s
+ * is_f8 branch), same shape as M8_cvt_rs_hf above.
+ */
+#define fGEN_TCG_M8_cvt_rs_f8(SHORTCODE) \
+    gen_helper_hmx_cvt_rs(tcg_env, RsV, \
+        tcg_constant_i32(HMX_CVT_RS_F8))
+
+/*
+ * M8_mxmem_f8 - store the FP8 convert pipeline's output. A dedicated
+ * tag (distinct opcode from the generic M8_mxmem), matching real
+ * hardware's separate F8 store addressing (see
+ * gen_hmx_cvt_store()'s HMX_CVTST_F8 branch).
+ */
+#define fGEN_TCG_M8_mxmem_f8(SHORTCODE) \
+    gen_hmx_cvt_store(ctx, RsV, RtV, HMX_CVTST_F8, HMX_CVTST_AGE0)
+/* The same for the convert before the latest one */
+#define fGEN_TCG_M8_mxmem_deep_f8(SHORTCODE) \
+    gen_hmx_cvt_store(ctx, RsV, RtV, HMX_CVTST_F8, HMX_CVTST_AGE1)
+
 /* The 2x2 store writes one output channel per pair. */
 #define fGEN_TCG_M8_mxmem_2x2(SHORTCODE) \
     gen_hmx_cvt_store(ctx, RsV, RtV, HMX_CVTST_2X2, HMX_CVTST_AGE0)
@@ -531,5 +564,23 @@
 #define fGEN_TCG_M8_mxmemdi_wei_hf(SHORTCODE) \
     gen_helper_hmx_matmul_fp(tcg_env, RsV, RtV, \
         tcg_constant_i32(HMX_WEI_PARAMS(HMX_WEI_HF, HMX_MOD_DI)))
+#define fGEN_TCG_M8_mxmem_wei_f8(SHORTCODE) \
+    gen_helper_hmx_matmul_fp(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_WEI_PARAMS(HMX_WEI_F8, HMX_MOD_NORMAL)))
+#define fGEN_TCG_M8_mxmems_wei_f8(SHORTCODE) \
+    gen_helper_hmx_matmul_fp(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_WEI_PARAMS(HMX_WEI_F8, HMX_MOD_SINGLE)))
+#define fGEN_TCG_M8_mxmemdr_wei_f8(SHORTCODE) \
+    gen_helper_hmx_matmul_fp(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_WEI_PARAMS(HMX_WEI_F8, HMX_MOD_DR)))
+#define fGEN_TCG_M8_mxmemdp_wei_f8(SHORTCODE) \
+    gen_helper_hmx_matmul_fp(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_WEI_PARAMS(HMX_WEI_F8, HMX_MOD_DP)))
+#define fGEN_TCG_M8_mxmema_wei_f8(SHORTCODE) \
+    gen_helper_hmx_matmul_fp(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_WEI_PARAMS(HMX_WEI_F8, HMX_MOD_ABOVE)))
+#define fGEN_TCG_M8_mxmemdi_wei_f8(SHORTCODE) \
+    gen_helper_hmx_matmul_fp(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_WEI_PARAMS(HMX_WEI_F8, HMX_MOD_DI)))
 
 #endif /* HEXAGON_GEN_TCG_HMX_H */

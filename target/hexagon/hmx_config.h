@@ -49,6 +49,7 @@ typedef struct HmxConfig {
     uint32_t xfp_cvt_frac;
     uint32_t xfp_cvt_exp;
     uint32_t xfp_inexact_enable;
+    bool mx_fp8_en;
     /* Without floating point, the FP converts deliver zeros. */
     bool hmx_fp_en;
     /* Without BF16, the bits of Rs that select it are ignored. */

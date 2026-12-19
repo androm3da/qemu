@@ -742,6 +742,7 @@ void gen_hmx_cvt_store(DisasContext *ctx, TCGv_i32 rs, TCGv_i32 rt,
                        int fmt, int age)
 {
     bool cm = fmt == HMX_CVTST_CM;
+    bool f8 = fmt == HMX_CVTST_F8;
     int spatial = cm ? HMX_SPATIAL_MASK_BITS_CM : HMX_SPATIAL_MASK_BITS_SM;
     TCGv_ptr hmx = gen_hmx_state();
     TCGv_ptr cvt = tcg_temp_new_ptr();
@@ -765,6 +766,12 @@ void gen_hmx_cvt_store(DisasContext *ctx, TCGv_i32 rs, TCGv_i32 rt,
     tcg_gen_addi_ptr(cvt, hmx, offsetof(HmxState, cvt_fxp));
     tcg_gen_andi_i32(base, rs, -HMX_ACT_CROUTON_SIZE);
     tcg_gen_andi_i32(dy, rt, -HMX_ACT_CROUTON_SIZE);
+    if (f8) {
+        /* Rs[0] selects the byte in each FP8 halfword. */
+        spatial &= ~1;
+        tcg_gen_andi_i32(tmp, rs, 1);
+        tcg_gen_add_i32(base, base, tmp);
+    }
     tcg_gen_andi_i32(ym, rt, spatial);
     tcg_gen_xori_i32(xm, ym, spatial);
     tcg_gen_and_i32(xoff, rs, xm);
@@ -791,6 +798,10 @@ void gen_hmx_cvt_store(DisasContext *ctx, TCGv_i32 rs, TCGv_i32 rt,
         tcg_gen_extract_i32(s, s, 7, 4);
         tcg_gen_shli_i32(s, s, 2);
         tcg_gen_or_i32(s, s, tmp);
+        if (f8) {
+            tcg_gen_andi_i32(tmp, rs, 1);
+            tcg_gen_or_i32(s, s, tmp);
+        }
     }
     tcg_gen_muli_i32(s, s, sizeof_field(HmxCvtStateFxp, data[0]));
     tcg_gen_movcond_i32(TCG_COND_LTU, tmp, x, xoff,
@@ -807,4 +818,70 @@ void gen_hmx_cvt_store(DisasContext *ctx, TCGv_i32 rs, TCGv_i32 rt,
     gen_hmx_next(y, ym);
     gen_hmx_next(ay, ym);
     tcg_gen_brcondi_i32(TCG_COND_NE, ay, 0, next_y);
+}
+
+/* Align the selected byte at bit 8, then expand its sign and magnitude. */
+static void gen_hmx_expand_f8(unsigned vece, TCGv_vec d, TCGv_vec raw,
+                              TCGv_vec scale)
+{
+    TCGv_vec byte = tcg_temp_new_vec_matching(d);
+    TCGv_vec sign = tcg_temp_new_vec_matching(d);
+    TCGv_vec bit7 = tcg_constant_vec_matching(d, vece, 0x80);
+
+    tcg_gen_mul_vec(vece, byte, raw, scale);
+    tcg_gen_shri_vec(vece, byte, byte, 8);
+    tcg_gen_and_vec(vece, sign, byte, bit7);
+    tcg_gen_add_vec(vece, d, byte, sign);
+    tcg_gen_shli_vec(vece, d, d, 7);
+    tcg_gen_cmpsel_vec(TCG_COND_EQ, vece, d, byte, bit7,
+                       tcg_constant_vec_matching(d, vece, 0xfe00), d);
+    if (HOST_BIG_ENDIAN) {
+        tcg_gen_shli_vec(vece, sign, d, 8);
+        tcg_gen_shri_vec(vece, d, d, 8);
+        tcg_gen_or_vec(vece, d, d, sign);
+    }
+}
+
+void gen_hmx_act_f8(TCGv_i32 rs, TCGv_i32 rt, uint32_t params)
+{
+    static const TCGOpcode ops[] = {
+        INDEX_op_mul_vec, INDEX_op_shri_vec, INDEX_op_add_vec,
+        INDEX_op_shli_vec, INDEX_op_cmpsel_vec, 0
+    };
+    static const GVecGen2s expand = {
+        .fniv = gen_hmx_expand_f8, .opt_opc = ops, .vece = MO_16,
+    };
+    int bytes = 0;
+
+    for (TCGType v = TCG_TYPE_V256; v >= TCG_TYPE_V128; v--) {
+        if (tcg_op_supported(INDEX_op_ld_vec, v, 0) &&
+            tcg_can_emit_vecop_list(ops, v, MO_16)) {
+            bytes = v == TCG_TYPE_V256 ? 128 : 64;
+            break;
+        }
+    }
+    if (!bytes) {
+        gen_helper_hmx_act_load(tcg_env, rs, rt, tcg_constant_i32(params));
+        return;
+    }
+
+    TCGv_ptr buf = tcg_temp_new_ptr();
+    TCGv_i32 odd = tcg_temp_new_i32(), n = tcg_temp_new_i32();
+    TCGv_i64 scale = tcg_temp_new_i64();
+    TCGLabel *loop = gen_new_label(), *done = gen_new_label();
+
+    gen_helper_hmx_act_f8(buf, tcg_env, rs, rt, tcg_constant_i32(params));
+    tcg_gen_brcondi_ptr(TCG_COND_EQ, buf, 0, done);
+    tcg_gen_andi_i32(odd, rs, 1);
+    tcg_gen_movcond_i32(TCG_COND_EQ, odd, odd,
+                        tcg_constant_i32(HOST_BIG_ENDIAN),
+                        tcg_constant_i32(256), tcg_constant_i32(1));
+    tcg_gen_extu_i32_i64(scale, odd);
+    tcg_gen_movi_i32(n, HMX_ACT_CROUTON_SIZE / bytes);
+    gen_set_label(loop);
+    tcg_gen_gvec_2s_var(buf, 0, buf, 0, bytes, bytes, scale, &expand);
+    tcg_gen_addi_ptr(buf, buf, bytes);
+    tcg_gen_subi_i32(n, n, 1);
+    tcg_gen_brcondi_i32(TCG_COND_NE, n, 0, loop);
+    gen_set_label(done);
 }

@@ -5,6 +5,7 @@
 
 #include "qemu/osdep.h"
 #include "cpu.h"
+#include "decode.h"
 #include "hmx_config.h"
 #include "hmx_state.h"
 
@@ -41,6 +42,7 @@ void hmx_init_config(HexagonCPU *cpu)
     hmx_cfg->xfp_cvt_frac           = 13;
     hmx_cfg->xfp_cvt_exp            = 8;
     hmx_cfg->xfp_inexact_enable     = 1;
+    hmx_cfg->mx_fp8_en              = false;
     /*
      * From v73 on, the bit-exact XFP MAC/convert path
      * (hmx_matmul_fp_xfp()/hmx_fp_convert_xfp()). Before that, the
@@ -70,6 +72,10 @@ void hmx_init_config(HexagonCPU *cpu)
     if (bf16) {
         hmx_cfg->mx_fp_acc_exp      = 9;
     }
+    if (ver >= HEX_VER_V81) {
+        hmx_cfg->mx_fp8_en          = true;
+    }
+
     /* A property of 0 keeps the default. */
     if (cpu->cfg.hmx_fp_rate) {
         hmx_cfg->mx_fp_rate = cpu->cfg.hmx_fp_rate;
@@ -87,8 +93,21 @@ void hmx_init_config(HexagonCPU *cpu)
     g_assert(hmx_cfg->mx_cols != 0 && hmx_cfg->mx_cols <= HMX_OUTPUT_CHANNELS);
     g_assert(hmx_cfg->mx_fp_cols != 0 &&
              hmx_cfg->mx_fp_cols <= HMX_OUTPUT_CHANNELS);
+
+    /*
+     * The F8 convert helpers rely on mx_fp8_en, but it is
+     * tag_rev_info.c.inc that makes the F8 convert instructions illegal
+     * where FP8 conversion is absent, so the two must agree. Only the XFP
+     * path implements F8 convert.  (F8 activations and weights are
+     * available from v79 and work on both paths.)
+     */
+    g_assert(hmx_cfg->mx_fp8_en ==
+             opcode_supported(M8_cvt_rs_f8, cpu->cfg.hex_def));
+    /* The "hmx-fp" and "hmx-bf16" properties. */
     hmx_cfg->hmx_fp_en = cpu->cfg.hmx_fp;
     hmx_cfg->hmx_bf16_en = bf16;
     hmx_cfg->hmx_bth = cpu->cfg.hmx_bth;
     g_assert(!bf16 || hmx_cfg->mx_fp_acc_exp >= HMX_BF16_MIN_ACC_EXP);
+
+    g_assert(!hmx_cfg->mx_fp8_en || hmx_cfg->hmx_fp_uses_xfp);
 }
