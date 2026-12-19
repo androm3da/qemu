@@ -333,7 +333,8 @@ qtests_riscv64 = ['riscv-csr-test'] + \
     'k230-decomp-gzip-test', 'k230-dwc-ssi-test'] : []) + \
    ['milkv-duo-test']
 
-qtests_hexagon = ['boot-serial-test', 'hexagon-config-test', 'l2vic-test',
+qtests_hexagon = ['boot-serial-test', 'hexagon-config-test',
+                  'hexagon-hmx-vtcm-test', 'l2vic-test',
                   'qcom-dsp-test',
                   'qct-qtimer-test']
 

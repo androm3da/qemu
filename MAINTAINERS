@@ -262,6 +262,7 @@ X: target/hexagon/idef-parser/
 X: target/hexagon/gen_idef_parser_funcs.py
 F: linux-user/hexagon/
 F: tests/tcg/hexagon/
+F: tests/qtest/hexagon-hmx-vtcm*
 F: disas/hexagon.c
 F: configs/targets/hexagon-linux-user.mak
 F: configs/targets/hexagon-softmmu.mak
