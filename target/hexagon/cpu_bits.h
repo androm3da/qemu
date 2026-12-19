@@ -20,12 +20,17 @@
 
 #include "qemu/bitops.h"
 #include "cpu-qom.h"
+#include "qapi/qapi-types-common.h"
 
 typedef struct HexagonCPUConfig {
     bool lldb_compat;
     uint32_t lldb_stack_adjust;
     bool short_circuit;
     bool ieee_fp_extension;
+    OnOffAuto hmx_bf16;
+    uint32_t hmx_fp_rate;
+    uint32_t hmx_fp_acc_norm;
+    uint32_t hmx_fp_acc_int;
     bool hmx_bth;
     const HexagonCPUDef *hex_def;
 } HexagonCPUConfig;

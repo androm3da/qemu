@@ -38,7 +38,7 @@
 #define fGEN_TCG_M8_mxclracc(SHORTCODE) \
     gen_helper_hmx_clracc(tcg_env)
 #define fGEN_TCG_M8_mxclracc_hf(SHORTCODE) \
-    gen_helper_hmx_clracc_hf(tcg_env)
+    gen_hmx_clracc_hf(ctx)
 
 /*
  * M8_mxswap / M8_mxswap_hf - toggle the fixed-point / FP accumulator set index
@@ -130,6 +130,26 @@
 #define fGEN_TCG_M8_mxmemd_blk_sm_act_ub(SHORTCODE) \
     gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
         tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_UB, HMX_ACT_FMT_SM, \
+                                      HMX_ACT_BLK_D)))
+#define fGEN_TCG_M8_mxmem_blk_sm_act_hf(SHORTCODE) \
+    gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_HF, HMX_ACT_FMT_SM, \
+                                      HMX_ACT_BLK)))
+#define fGEN_TCG_M8_mxmem_sm_act_hf(SHORTCODE) \
+    gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_HF, HMX_ACT_FMT_SM, \
+                                      HMX_ACT_NOBLK)))
+#define fGEN_TCG_M8_mxmemu_blk_sm_act_hf(SHORTCODE) \
+    gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_HF, HMX_ACT_FMT_SM, \
+                                      HMX_ACT_BLK_U)))
+#define fGEN_TCG_M8_mxmems_blk_sm_act_hf(SHORTCODE) \
+    gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_HF, HMX_ACT_FMT_SM, \
+                                      HMX_ACT_BLK_S)))
+#define fGEN_TCG_M8_mxmemd_blk_sm_act_hf(SHORTCODE) \
+    gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_HF, HMX_ACT_FMT_SM, \
                                       HMX_ACT_BLK_D)))
 #define fGEN_TCG_M8_mxmem_blk_dm_act_ub(SHORTCODE) \
     gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
@@ -441,5 +461,28 @@
 /* The 2x2 store writes one output channel per pair. */
 #define fGEN_TCG_M8_mxmem_2x2(SHORTCODE) \
     gen_hmx_cvt_store(ctx, RsV, RtV, HMX_CVTST_2X2, HMX_CVTST_AGE0)
+
+/*
+ * M8_mxmem[s,dr,dp,a,di]_wei_{hf,f8} - FP weight load + FP matrix
+ * multiply, every weight type/modifier combination.
+ */
+#define fGEN_TCG_M8_mxmem_wei_hf(SHORTCODE) \
+    gen_helper_hmx_matmul_fp(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_WEI_PARAMS(HMX_WEI_HF, HMX_MOD_NORMAL)))
+#define fGEN_TCG_M8_mxmems_wei_hf(SHORTCODE) \
+    gen_helper_hmx_matmul_fp(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_WEI_PARAMS(HMX_WEI_HF, HMX_MOD_SINGLE)))
+#define fGEN_TCG_M8_mxmemdr_wei_hf(SHORTCODE) \
+    gen_helper_hmx_matmul_fp(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_WEI_PARAMS(HMX_WEI_HF, HMX_MOD_DR)))
+#define fGEN_TCG_M8_mxmemdp_wei_hf(SHORTCODE) \
+    gen_helper_hmx_matmul_fp(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_WEI_PARAMS(HMX_WEI_HF, HMX_MOD_DP)))
+#define fGEN_TCG_M8_mxmema_wei_hf(SHORTCODE) \
+    gen_helper_hmx_matmul_fp(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_WEI_PARAMS(HMX_WEI_HF, HMX_MOD_ABOVE)))
+#define fGEN_TCG_M8_mxmemdi_wei_hf(SHORTCODE) \
+    gen_helper_hmx_matmul_fp(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_WEI_PARAMS(HMX_WEI_HF, HMX_MOD_DI)))
 
 #endif /* HEXAGON_GEN_TCG_HMX_H */

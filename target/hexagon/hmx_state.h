@@ -11,6 +11,7 @@
 #define HEXAGON_HMX_STATE_H
 
 #include <stdint.h>
+#include "hmx_xfp.h"
 
 /*
  * HMX Architecture Constants
@@ -25,6 +26,20 @@
 #define HMX_OUTPUT_WORD_BYTES   ((uint32_t)sizeof(uint32_t))
 #define HMX_BIAS_HIGH_WORD_OFFSET 128
 #define HMX_FXP_WEIGHTS_PER_WORD 4
+#define HMX_MATMUL_RS_BF16_BIT   6
+#define HMX_BF16_MIN_ACC_EXP     8
+#define HMX_BF16_BINARY32_SHIFT  16
+#define HMX_BF16_RNE_BIAS        UINT32_C(0x7fff)
+#define HMX_BF16_SIGN_MASK       UINT16_C(0x8000)
+#define HMX_BF16_EXP_MASK        UINT16_C(0x7f80)
+#define HMX_BF16_FRAC_MASK       UINT16_C(0x007f)
+#define HMX_BF16_MAX_FINITE      UINT16_C(0x7f7f)
+#define HMX_BF16_MAX_EMAX_MINUS_1 UINT16_C(0x7eff)
+#define HMX_BF16_NEG_MAX_FINITE \
+    (HMX_BF16_SIGN_MASK | HMX_BF16_MAX_FINITE)
+#define HMX_BF16_NEG_MAX_EMAX_MINUS_1 \
+    (HMX_BF16_SIGN_MASK | HMX_BF16_MAX_EMAX_MINUS_1)
+#define HMX_BF16_CANONICAL_NAN   UINT16_C(0xffff)
 
 #define HMX_ACT_CROUTON_SIZE    2048  /* 2KB crouton */
 /* 4KB: 2 croutons */
@@ -41,9 +56,17 @@ typedef struct HmxAccFxp {
     int32_t high[HMX_SPATIAL_DIM_FXP][HMX_OUTPUT_CHANNELS];
 } HmxAccFxp;
 
-/* FP accumulator cell storage: IEEE binary64 bit patterns */
+/*
+ * FP accumulator cell storage.  `xfp_data` is the bit-exact flat XFP
+ * representation (HmxXfp, hmx_xfp.h) that the
+ * hmx_matmul_fp_xfp()/hmx_fp_convert_xfp() path uses from v73 on.
+ * XFP "true zero" (status.zero=1, exp=-256) is NOT all-zero memory,
+ * so xfp_data must always be initialized via hmx_fp_acc_zero(), never
+ * memset() -- see hmx_helper.c.
+ */
 typedef struct HmxAccFp {
     uint64_t data[HMX_SPATIAL_DIM_FP][HMX_OUTPUT_CHANNELS];
+    HmxXfp xfp_data[HMX_SPATIAL_DIM_FP][HMX_OUTPUT_CHANNELS];
 } HmxAccFp;
 
 /* Which accumulator a deferred clear and swap applies to */
@@ -72,6 +95,17 @@ typedef struct HmxCvtStateFp {
 typedef struct HmxState {
     /* Accumulators: 2 sets for swap operation */
     HmxAccSet acc[HMX_NUM_ACC_SETS];
+
+    /*
+     * XFP MAC product scratch: one rate-8 batch of pre-reduction
+     * products per (acc set, spatial, output channel), consumed by
+     * hmx_xfp_batch8() once the 8th lane is written -- see
+     * hmx_matmul_fp_xfp()/hmx_fp_spatial_mac_xfp() in hmx_helper.c.
+     * XFP path only (hmx_cfg->hmx_fp_uses_xfp); unused, and left
+     * zero-initialized, before v73.
+     */
+    HmxXfp fp_mac_cache[HMX_NUM_ACC_SETS][HMX_SPATIAL_DIM_FP]
+                       [HMX_OUTPUT_CHANNELS][8];
 
     /* Convert state: 3 ages for feedback operations */
     HmxCvtStateFxp cvt_fxp[HMX_NUM_CVT_AGES];
@@ -104,6 +138,8 @@ typedef struct HmxState {
     uint32_t act_type;      /* HMX_ACT_UB, HMX_ACT_HF, HMX_ACT_F8 */
     uint8_t  is_f8_odd;     /* Rs[0]: FP8 activation reads odd byte of pair */
     uint8_t  fp8_odd_sel;   /* cvt Rs[11]: FP8 convert writes odd (1) half */
+    /* HF matmul input format selected by Rs[6]. */
+    uint8_t  is_bf16;
 
     /*
      * Multi-tap convolution state (computed by activation load,
@@ -260,6 +296,9 @@ static inline int hmx_compute_indices(int start, int stop, int inc,
 #define HMX_WEI_SB1    6
 #define HMX_WEI_N_2X   7
 
+/* Weight types for matmul_fp (bits 7:0) */
+#define HMX_WEI_HF     0
+
 /* Memory access modifier (bits 15:8) */
 #define HMX_MOD_NORMAL  0
 #define HMX_MOD_SINGLE  1
@@ -270,6 +309,7 @@ static inline int hmx_compute_indices(int start, int stop, int inc,
 
 /* Activation type (bits 3:0 of act_load params) */
 #define HMX_ACT_UB     0
+#define HMX_ACT_HF     1
 
 /* Activation format (bit 4 of act_load params) */
 #define HMX_ACT_FMT_SM  0
@@ -425,5 +465,13 @@ static inline uint32_t hmx_bias_output_bias_unsigned(uint64_t raw)
     uint32_t bits11_4 = (raw >> 23) & 0xFF; /* Out bias[11:4] = BIAS[30:23] */
     return (bits11_4 << 4) | (bit3 << 3) | bits2_0;
 }
+
+/*
+ * Initialize a zeroed HmxState's FP accumulators and MAC product cache to
+ * XFP true-zero, which all-zero memory is not.  The fields are unused before
+ * v73.  To be called wherever the state is allocated or zeroed: it is shared
+ * between threads, so not when a CPU is reset.
+ */
+void hmx_init_fp_state(void *hmx_state);
 
 #endif /* HEXAGON_HMX_STATE_H */

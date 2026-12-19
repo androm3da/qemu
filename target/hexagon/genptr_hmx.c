@@ -20,6 +20,67 @@ static TCGv_ptr gen_hmx_state(void)
     return hmx;
 }
 
+/*
+ * XFP cells have a 128-bit zero encoding. Seed a vector from the native
+ * cell representation and repeat it across the array. The MAC scratch
+ * uses a distinct encoding for a product that did not participate.
+ */
+static void gen_hmx_fill_xfp(TCGv_ptr hmx, int offset, int size,
+                             HmxXfp value, TCGType type)
+{
+    TCGv_ptr p = tcg_temp_new_ptr(), seed = tcg_temp_new_ptr();
+    TCGv_i32 n = tcg_temp_new_i32();
+    TCGLabel *loop = gen_new_label();
+    TCGv_vec pattern = tcg_temp_new_vec(type);
+    int bytes = type == TCG_TYPE_V256 ? 32 : 16;
+    uint64_t words[2];
+
+    QEMU_BUILD_BUG_ON(sizeof(words) != sizeof(HmxXfp));
+    assert(QEMU_IS_ALIGNED(size, 256));
+    memcpy(words, &value, sizeof(words));
+    tcg_gen_addi_ptr(seed, hmx, offset);
+    for (int i = 0; i < bytes; i += sizeof(value)) {
+        tcg_gen_st_i64(tcg_constant_i64(words[0]), seed, i);
+        tcg_gen_st_i64(tcg_constant_i64(words[1]), seed, i + sizeof(words[0]));
+    }
+    tcg_gen_mov_ptr(p, seed);
+    tcg_gen_movi_i32(n, size / 256);
+    gen_set_label(loop);
+    tcg_gen_ld_vec(pattern, seed, 0);
+    for (int i = 0; i < 256; i += bytes) {
+        tcg_gen_st_vec(pattern, p, i);
+    }
+    tcg_gen_addi_ptr(p, p, 256);
+    tcg_gen_subi_i32(n, n, 1);
+    tcg_gen_brcondi_i32(TCG_COND_NE, n, 0, loop);
+}
+
+void gen_hmx_clracc_hf(DisasContext *ctx)
+{
+    TCGType vec = tcg_op_supported(INDEX_op_ld_vec, TCG_TYPE_V256, 0) ?
+                  TCG_TYPE_V256 : TCG_TYPE_V128;
+
+    if (ctx->hex_def->hex_version < HEX_VER_V73 ||
+        !tcg_op_supported(INDEX_op_ld_vec, vec, 0)) {
+        gen_helper_hmx_clracc_hf(tcg_env);
+        return;
+    }
+
+    TCGv_ptr hmx = gen_hmx_state();
+    for (int i = 0; i < HMX_NUM_ACC_SETS; i++) {
+        int base = offsetof(HmxState, acc) + i * sizeof(HmxAccSet);
+        int len = sizeof_field(HmxAccFp, xfp_data);
+
+        gen_hmx_fill_xfp(hmx, base + offsetof(HmxAccSet, fp_primary.xfp_data),
+                         len, hmx_xfp_zero(), vec);
+        gen_hmx_fill_xfp(hmx, base + offsetof(HmxAccSet, fp_secondary.xfp_data),
+                         len, hmx_xfp_zero(), vec);
+    }
+    gen_hmx_fill_xfp(hmx, offsetof(HmxState, fp_mac_cache),
+                     sizeof_field(HmxState, fp_mac_cache), hmx_xfp_no_part(),
+                     vec);
+}
+
 /* Both fixed-point accumulators of a set consist of 32-bit lanes. */
 void gen_hmx_accshl(void)
 {

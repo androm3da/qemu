@@ -90,8 +90,13 @@ static const Property hexagon_cpu_properties[] = {
                          0, qdev_prop_uint32, target_ulong),
     DEFINE_PROP_BOOL("short-circuit", HexagonCPU, cfg.short_circuit, true),
     DEFINE_PROP_BOOL("ieee-fp", HexagonCPU, cfg.ieee_fp_extension, true),
+    DEFINE_PROP_UINT32("hmx-fp-rate", HexagonCPU, cfg.hmx_fp_rate, 0),
+    DEFINE_PROP_UINT32("hmx-fp-acc-norm", HexagonCPU, cfg.hmx_fp_acc_norm, 0),
+    DEFINE_PROP_UINT32("hmx-fp-acc-int", HexagonCPU, cfg.hmx_fp_acc_int, 0),
     /* The default depends on the version: see hexagon_cpu_init() */
     DEFINE_PROP_BOOL("hmx-bth", HexagonCPU, cfg.hmx_bth, true),
+    DEFINE_PROP_ON_OFF_AUTO("hmx-bf16", HexagonCPU, cfg.hmx_bf16,
+                            ON_OFF_AUTO_AUTO),
 };
 
 const char * const hexagon_regnames[TOTAL_PER_THREAD_REGS] = {
@@ -589,6 +594,16 @@ static void hexagon_cpu_realize(DeviceState *dev, Error **errp)
 
     cpu->cfg.hex_def = mcc->hex_def;
 
+    if (cpu->cfg.hmx_fp_rate &&
+        (!is_power_of_2(cpu->cfg.hmx_fp_rate) || cpu->cfg.hmx_fp_rate > 8)) {
+        error_setg(errp, "hmx-fp-rate must be 1, 2, 4 or 8");
+        return;
+    }
+    if (cpu->cfg.hmx_fp_acc_int &&
+        (cpu->cfg.hmx_fp_acc_int < 5 || cpu->cfg.hmx_fp_acc_int > 8)) {
+        error_setg(errp, "hmx-fp-acc-int must be from 5 to 8");
+        return;
+    }
     hmx_init_config(cpu);
 #ifdef CONFIG_USER_ONLY
     /* All threads of the process share one HMX unit */
@@ -598,6 +613,7 @@ static void hexagon_cpu_realize(DeviceState *dev, Error **errp)
         if (!user_hmx) {
             user_hmx = qemu_memalign(__alignof__(HmxState), sizeof(*user_hmx));
             memset(user_hmx, 0, sizeof(*user_hmx));
+            hmx_init_fp_state(user_hmx);
         }
         cpu->hmx = user_hmx;
     }

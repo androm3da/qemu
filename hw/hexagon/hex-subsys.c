@@ -22,6 +22,7 @@
 #include "hw/core/qdev.h"
 #include "hw/core/sysbus.h"
 #include "system/address-spaces.h"
+#include "target/hexagon/cpu.h"
 
 #define HEX_L2VIC_CPU_IRQS 8
 
@@ -215,16 +216,31 @@ void hex_subsys_create(HexagonCommonMachineState *hms,
     hms->pmu = pmu_create(hms);
 }
 
-/* Set the VTCM range from the machine configuration table. */
+/*
+ * Set the CPU's VTCM range and HMX arithmetic parameters from the
+ * machine configuration table.  Only use a rate supported by the CPU.
+ */
 static void hex_subsys_set_cpu_features(HexagonCommonMachineState *hms,
                                         DeviceState *cpu)
 {
     const union hexagon_config_table *cfg = (const void *)hms->cfgtable_data;
+    HexagonCPUClass *mcc = HEXAGON_CPU_GET_CLASS(cpu);
 
     qdev_prop_set_uint64(cpu, "vtcm-base",
                          (uint64_t)le32_to_cpu(cfg->vtcm_base) << 16);
     qdev_prop_set_uint32(cpu, "vtcm-size-kb",
                          le32_to_cpu(cfg->vtcm_size_kb));
+
+    if (mcc->hex_def->hex_version >= HEX_VER_V81) {
+        uint32_t fp_rate = le32_to_cpu(cfg->coproc2_reg1) & 0xff;
+
+        if (is_power_of_2(fp_rate) && fp_rate <= 8) {
+            qdev_prop_set_uint32(cpu, "hmx-fp-rate", fp_rate);
+        }
+        qdev_prop_set_enum(cpu, "hmx-bf16",
+                           (le32_to_cpu(cfg->coproc2_fp16_acc_exp) & 1) ?
+                           ON_OFF_AUTO_ON : ON_OFF_AUTO_OFF);
+    }
 
     /* -cpu and -global take precedence over the table. */
     qdev_prop_set_globals(cpu);
