@@ -8,9 +8,16 @@
 
 #include "cpu-qom.h"
 
+/*
+ * mx_group_conv: a channel start above the stop selects group convolution.
+ */
 typedef struct HmxConfig {
     bool hmx_present;
+    uint32_t mx_rows;
     uint32_t mx_cols;
+    bool mx_group_conv;
+    /* The low nibble of a weight is signed, the high one takes the carry */
+    bool hmx_bth;
 } HmxConfig;
 
 void hmx_init_config(HexagonCPU *cpu);

@@ -307,6 +307,7 @@ struct ArchCPU {
 #endif
     HmxState *hmx;
     HmxConfig hmx_cfg;
+    struct HmxFxpWork *hmx_fxp_work;
 };
 
 static inline HexagonHVXContext *hex_hvx(CPUHexagonState *env)

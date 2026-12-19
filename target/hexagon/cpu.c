@@ -90,6 +90,8 @@ static const Property hexagon_cpu_properties[] = {
                          0, qdev_prop_uint32, target_ulong),
     DEFINE_PROP_BOOL("short-circuit", HexagonCPU, cfg.short_circuit, true),
     DEFINE_PROP_BOOL("ieee-fp", HexagonCPU, cfg.ieee_fp_extension, true),
+    /* The default depends on the version: see hexagon_cpu_init() */
+    DEFINE_PROP_BOOL("hmx-bth", HexagonCPU, cfg.hmx_bth, true),
 };
 
 const char * const hexagon_regnames[TOTAL_PER_THREAD_REGS] = {
@@ -691,10 +693,23 @@ static void hexagon_cpu_set_irq(void *opaque, int irq, int level)
 }
 #endif
 
+static void hexagon_cpu_finalize(Object *obj)
+{
+    qemu_vfree(HEXAGON_CPU(obj)->hmx_fxp_work);
+}
+
 static void hexagon_cpu_init(Object *obj)
 {
-#ifndef CONFIG_USER_ONLY
     HexagonCPU *cpu = HEXAGON_CPU(obj);
+    HexagonCPUClass *mcc = HEXAGON_CPU_GET_CLASS(obj);
+
+    /*
+     * HMX splits a weight byte into nibbles for the two sub-columns.  From
+     * v85 the low nibble is unsigned; before, it is signed and the high
+     * nibble takes the carry (BTHENC).  A few v81 cores also lack it.
+     */
+    cpu->cfg.hmx_bth = mcc->hex_def->hex_version < HEX_VER_V85;
+#ifndef CONFIG_USER_ONLY
 
     qdev_init_gpio_in(DEVICE(cpu), hexagon_cpu_set_irq, 8);
 
@@ -875,6 +890,19 @@ void hexagon_hmx_fault(CPUHexagonState *env, uint32_t va, int slot,
                        uintptr_t ra)
 {
     set_badva_regs(env, va, slot, MMU_DATA_LOAD);
+    raise_coproc_exception(env, ra);
+}
+
+/* A multiply reports both of its loads, and BVS says which one faulted. */
+void hexagon_hmx_pair_fault(CPUHexagonState *env, uint32_t wei_va,
+                            uint32_t act_va, bool act_bad, uintptr_t ra)
+{
+    env->t_sreg[HEX_SREG_BADVA] = act_bad ? act_va : wei_va;
+    env->t_sreg[HEX_SREG_BADVA0] = wei_va;
+    env->t_sreg[HEX_SREG_BADVA1] = act_va;
+    SET_SSR_FIELD(env, SSR_V0, 1);
+    SET_SSR_FIELD(env, SSR_V1, 1);
+    SET_SSR_FIELD(env, SSR_BVS, act_bad);
     raise_coproc_exception(env, ra);
 }
 
@@ -1132,6 +1160,7 @@ static const TypeInfo hexagon_cpu_type_infos[] = {
         .instance_size = sizeof(HexagonCPU),
         .instance_align = __alignof(HexagonCPU),
         .instance_init = hexagon_cpu_init,
+        .instance_finalize = hexagon_cpu_finalize,
         .abstract = true,
         .class_size = sizeof(HexagonCPUClass),
         .class_init = hexagon_cpu_class_init,

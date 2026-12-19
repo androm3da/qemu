@@ -20,6 +20,19 @@
 #define HMX_STATE_PTR_OFS offsetof(CPUHexagonState, hmx_state)
 
 /*
+ * A weight load multiplies only if its packet also loads an activation.  On
+ * its own it reads memory and does nothing else.
+ */
+#define HMX_WEI_PARAMS(TYPE, MOD) \
+    (HMX_PACK_WEI(TYPE, MOD) | \
+     (ctx->pkt.pkt_has_hmx_act ? 0 : HMX_WEI_NO_ACT))
+
+#define HMX_ACT_PARAMS(TYPE, FMT, MOD) \
+    (HMX_PACK_ACT(TYPE, FMT, MOD) | \
+     (ctx->pkt.pkt_has_hmx_wei ? 0 : HMX_ACT_ALONE) | \
+     (ctx->insn->slot == 1 ? HMX_ACT_SLOT1 : 0))
+
+/*
  * M8_mxclracc / M8_mxclracc_hf - clear both accumulator sets.
  */
 #define fGEN_TCG_M8_mxclracc(SHORTCODE) \
@@ -72,5 +85,161 @@
     gen_hmx_bias(ctx, RsV, true, false)
 #define fGEN_TCG_M8_mxmem2_st_bias(SHORTCODE) \
     gen_hmx_bias(ctx, RsV, true, true)
+
+/*
+ * M8_mxmem*_act_ub - activation load (spatial-major, block mode).
+ */
+#define fGEN_TCG_M8_mxmem_blk_sm_act_ub(SHORTCODE) \
+    gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_UB, HMX_ACT_FMT_SM, \
+                                      HMX_ACT_BLK)))
+
+/*
+ * M8_mxmem_wei_b - byte weight load + FXP matrix multiply against the
+ * activation latched by the preceding act-load instruction.
+ */
+#define fGEN_TCG_M8_mxmem_wei_b(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_B, HMX_MOD_NORMAL))
+
+/*
+ * M8_mxmem*_act_{ub,hf,f8} - activation load, all formats/modifiers.
+ * HELPER(hmx_act_load) already handles every type/format/modifier
+ * combination, so these are all straightforward.
+ */
+#define fGEN_TCG_M8_mxmem_sm_act_ub(SHORTCODE) \
+    gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_UB, HMX_ACT_FMT_SM, \
+                                      HMX_ACT_NOBLK)))
+#define fGEN_TCG_M8_mxmemu_blk_sm_act_ub(SHORTCODE) \
+    gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_UB, HMX_ACT_FMT_SM, \
+                                      HMX_ACT_BLK_U)))
+#define fGEN_TCG_M8_mxmems_blk_sm_act_ub(SHORTCODE) \
+    gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_UB, HMX_ACT_FMT_SM, \
+                                      HMX_ACT_BLK_S)))
+#define fGEN_TCG_M8_mxmemd_blk_sm_act_ub(SHORTCODE) \
+    gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_UB, HMX_ACT_FMT_SM, \
+                                      HMX_ACT_BLK_D)))
+#define fGEN_TCG_M8_mxmem_blk_dm_act_ub(SHORTCODE) \
+    gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_UB, HMX_ACT_FMT_DM, \
+                                      HMX_ACT_BLK)))
+#define fGEN_TCG_M8_mxmem_dm_act_ub(SHORTCODE) \
+    gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_UB, HMX_ACT_FMT_DM, \
+                                      HMX_ACT_NOBLK)))
+#define fGEN_TCG_M8_mxmemu_blk_dm_act_ub(SHORTCODE) \
+    gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_UB, HMX_ACT_FMT_DM, \
+                                      HMX_ACT_BLK_U)))
+#define fGEN_TCG_M8_mxmems_blk_dm_act_ub(SHORTCODE) \
+    gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_UB, HMX_ACT_FMT_DM, \
+                                      HMX_ACT_BLK_S)))
+#define fGEN_TCG_M8_mxmemd_blk_dm_act_ub(SHORTCODE) \
+    gen_helper_hmx_act_load(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_ACT_PARAMS(HMX_ACT_UB, HMX_ACT_FMT_DM, \
+                                      HMX_ACT_BLK_D)))
+
+/*
+ * M8_mxmem*_wei_{b,sm,n,c,sc,b1,sb1,n_2x} - FXP weight load +
+ * matrix multiply, all modifiers.
+ */
+#define fGEN_TCG_M8_mxmem_wei_sm(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SM, HMX_MOD_NORMAL))
+#define fGEN_TCG_M8_mxmem_wei_n(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_N, HMX_MOD_NORMAL))
+#define fGEN_TCG_M8_mxmem_wei_c(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_C, HMX_MOD_NORMAL))
+#define fGEN_TCG_M8_mxmem_wei_sc(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SC, HMX_MOD_NORMAL))
+#define fGEN_TCG_M8_mxmem_wei_b1(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_B1, HMX_MOD_NORMAL))
+#define fGEN_TCG_M8_mxmem_wei_sb1(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SB1, HMX_MOD_NORMAL))
+#define fGEN_TCG_M8_mxmem_wei_n_2x(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_N_2X, HMX_MOD_NORMAL))
+#define fGEN_TCG_M8_mxmems_wei_b(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_B, HMX_MOD_SINGLE))
+#define fGEN_TCG_M8_mxmems_wei_sm(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SM, HMX_MOD_SINGLE))
+#define fGEN_TCG_M8_mxmems_wei_n(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_N, HMX_MOD_SINGLE))
+#define fGEN_TCG_M8_mxmems_wei_c(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_C, HMX_MOD_SINGLE))
+#define fGEN_TCG_M8_mxmems_wei_sc(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SC, HMX_MOD_SINGLE))
+#define fGEN_TCG_M8_mxmems_wei_b1(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_B1, HMX_MOD_SINGLE))
+#define fGEN_TCG_M8_mxmems_wei_sb1(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SB1, HMX_MOD_SINGLE))
+#define fGEN_TCG_M8_mxmems_wei_n_2x(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_N_2X, HMX_MOD_SINGLE))
+#define fGEN_TCG_M8_mxmemdr_wei_b(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_B, HMX_MOD_DR))
+#define fGEN_TCG_M8_mxmemdr_wei_sm(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SM, HMX_MOD_DR))
+#define fGEN_TCG_M8_mxmemdr_wei_n(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_N, HMX_MOD_DR))
+#define fGEN_TCG_M8_mxmemdr_wei_c(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_C, HMX_MOD_DR))
+#define fGEN_TCG_M8_mxmemdr_wei_sc(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SC, HMX_MOD_DR))
+#define fGEN_TCG_M8_mxmemdr_wei_b1(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_B1, HMX_MOD_DR))
+#define fGEN_TCG_M8_mxmemdr_wei_sb1(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SB1, HMX_MOD_DR))
+#define fGEN_TCG_M8_mxmemdr_wei_n_2x(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_N_2X, HMX_MOD_DR))
+#define fGEN_TCG_M8_mxmemdp_wei_b(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_B, HMX_MOD_DP))
+#define fGEN_TCG_M8_mxmemdp_wei_sm(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SM, HMX_MOD_DP))
+#define fGEN_TCG_M8_mxmemdp_wei_n(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_N, HMX_MOD_DP))
+#define fGEN_TCG_M8_mxmemdp_wei_c(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_C, HMX_MOD_DP))
+#define fGEN_TCG_M8_mxmemdp_wei_sc(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SC, HMX_MOD_DP))
+#define fGEN_TCG_M8_mxmemdp_wei_b1(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_B1, HMX_MOD_DP))
+#define fGEN_TCG_M8_mxmemdp_wei_sb1(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SB1, HMX_MOD_DP))
+#define fGEN_TCG_M8_mxmemdp_wei_n_2x(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_N_2X, HMX_MOD_DP))
+#define fGEN_TCG_M8_mxmema_wei_b(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_B, HMX_MOD_ABOVE))
+#define fGEN_TCG_M8_mxmema_wei_sm(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SM, HMX_MOD_ABOVE))
+#define fGEN_TCG_M8_mxmema_wei_n(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_N, HMX_MOD_ABOVE))
+#define fGEN_TCG_M8_mxmema_wei_c(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_C, HMX_MOD_ABOVE))
+#define fGEN_TCG_M8_mxmema_wei_sc(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SC, HMX_MOD_ABOVE))
+#define fGEN_TCG_M8_mxmema_wei_b1(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_B1, HMX_MOD_ABOVE))
+#define fGEN_TCG_M8_mxmema_wei_sb1(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SB1, HMX_MOD_ABOVE))
+#define fGEN_TCG_M8_mxmema_wei_n_2x(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_N_2X, HMX_MOD_ABOVE))
+#define fGEN_TCG_M8_mxmemdi_wei_b(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_B, HMX_MOD_DI))
+#define fGEN_TCG_M8_mxmemdi_wei_sm(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SM, HMX_MOD_DI))
+#define fGEN_TCG_M8_mxmemdi_wei_n(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_N, HMX_MOD_DI))
+#define fGEN_TCG_M8_mxmemdi_wei_c(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_C, HMX_MOD_DI))
+#define fGEN_TCG_M8_mxmemdi_wei_sc(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SC, HMX_MOD_DI))
+#define fGEN_TCG_M8_mxmemdi_wei_b1(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_B1, HMX_MOD_DI))
+#define fGEN_TCG_M8_mxmemdi_wei_sb1(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_SB1, HMX_MOD_DI))
+#define fGEN_TCG_M8_mxmemdi_wei_n_2x(SHORTCODE) \
+    gen_hmx_fxp(ctx, RsV, RtV, HMX_WEI_PARAMS(HMX_WEI_N_2X, HMX_MOD_DI))
 
 #endif /* HEXAGON_GEN_TCG_HMX_H */

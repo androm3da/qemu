@@ -237,6 +237,13 @@ static void fill_hmx(NoteCursor *c, const CPUHexagonState *env)
     put_u32(c, hmx->cvt_acc_clear_set);
     /* Fields added since the note was first defined go here, at the end. */
     put_u32(c, hmx->current_fp_acc_set);
+    for (int i = 0; i < HMX_NUM_ACC_SETS; i++) {
+        for (int y = 0; y < HMX_SPATIAL_DIM_FXP; y++) {
+            for (int x = 0; x < HMX_OUTPUT_CHANNELS; x++) {
+                put_u32(c, hmx->acc[i].fxp_primary.high[y][x]);
+            }
+        }
+    }
 }
 
 #ifndef CONFIG_USER_ONLY

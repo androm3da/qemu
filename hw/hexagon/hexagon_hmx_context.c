@@ -18,11 +18,13 @@ static void hexagon_hmx_context_reset_hold(Object *obj, ResetType type)
 
 static const VMStateDescription vmstate_hmx_acc_fxp = {
     .name = "hexagon_hmx_acc_fxp",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_2DARRAY(data, HmxAccFxp, HMX_SPATIAL_DIM_FXP,
                         HMX_OUTPUT_CHANNELS, 0, vmstate_info_int32, int32_t),
+        VMSTATE_2DARRAY(high, HmxAccFxp, HMX_SPATIAL_DIM_FXP,
+                        HMX_OUTPUT_CHANNELS, 2, vmstate_info_int32, int32_t),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -103,7 +105,7 @@ static bool hmx_vmstate_v2(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_hmx_regs = {
     .name = "hexagon_hmx_regs",
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT_ARRAY_TEST(acc, HmxState, HMX_NUM_ACC_SETS,
@@ -124,6 +126,8 @@ static const VMStateDescription vmstate_hmx_regs = {
         VMSTATE_UINT32_V(current_fp_acc_set, HmxState, 2),
         VMSTATE_BUFFER(act_buffer, HmxState),
         VMSTATE_UINT32(act_rs, HmxState),
+        VMSTATE_UINT32_V(act_rt, HmxState, 2),
+        VMSTATE_UINT32_V(act_format, HmxState, 2),
         VMSTATE_UINT32(act_type, HmxState),
         VMSTATE_UINT8(is_f8_odd, HmxState),
         VMSTATE_UINT8(fp8_odd_sel, HmxState),
@@ -149,6 +153,7 @@ static const VMStateDescription vmstate_hmx_regs = {
         VMSTATE_UINT32(cvt_fxp_pending_age, HmxState),
         VMSTATE_UINT32(cvt_acc_clear_pending, HmxState),
         VMSTATE_UINT32(cvt_acc_clear_set, HmxState),
+        VMSTATE_BOOL_V(act_fault, HmxState, 3),
         VMSTATE_END_OF_LIST()
     },
 };

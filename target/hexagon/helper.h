@@ -194,3 +194,6 @@ DEF_HELPER_1(hmx_clracc_hf, void, env)
 #ifndef CONFIG_USER_ONLY
 DEF_HELPER_3(hmx_check_bias, void, env, i32, i32)
 #endif
+DEF_HELPER_4(hmx_act_load, void, env, i32, i32, i32)
+DEF_HELPER_4(hmx_fxp_begin, ptr, env, i32, i32, i32)
+DEF_HELPER_1(hmx_fxp_load_tap, i32, env)

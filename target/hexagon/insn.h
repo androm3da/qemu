@@ -73,6 +73,8 @@ struct Packet {
 
     bool pkt_has_hvx;
     bool pkt_has_hmx;
+    bool pkt_has_hmx_act;
+    bool pkt_has_hmx_wei;
     Insn *vhist_insn;
     bool pkt_has_hlx;
 

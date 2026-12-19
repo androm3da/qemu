@@ -846,6 +846,8 @@ int decode_packet(DisasContext *ctx, int max_words, const uint32_t *words,
     pkt->pkt_has_hvx = false;
     pkt->pkt_has_hlx = false;
     pkt->pkt_has_hmx = false;
+    pkt->pkt_has_hmx_act = false;
+    pkt->pkt_has_hmx_wei = false;
     for (i = 0; i < num_insns; i++) {
         pkt->pkt_has_hvx |=
             GET_ATTRIB(pkt->insn[i].opcode, A_CVI);
@@ -853,6 +855,11 @@ int decode_packet(DisasContext *ctx, int max_words, const uint32_t *words,
             GET_ATTRIB(pkt->insn[i].opcode, A_HLX);
         pkt->pkt_has_hmx |=
             GET_ATTRIB(pkt->insn[i].opcode, A_HMX);
+        /* The activation half of an HMX activation and weight pair */
+        pkt->pkt_has_hmx_act |=
+            GET_ATTRIB(pkt->insn[i].opcode, A_PAIR_1OF2);
+        pkt->pkt_has_hmx_wei |=
+            GET_ATTRIB(pkt->insn[i].opcode, A_PAIR_2OF2);
     }
 
     /*

@@ -88,5 +88,7 @@ extern const target_ulong reg_immut_masks[TOTAL_PER_THREAD_REGS];
 
 void gen_hmx_accshl(void);
 void gen_hmx_bias(DisasContext *ctx, TCGv_i32 rs, bool store, bool wide);
+void gen_hmx_fxp(DisasContext *ctx, TCGv_i32 rs, TCGv_i32 rt,
+                 uint32_t params);
 
 #endif
