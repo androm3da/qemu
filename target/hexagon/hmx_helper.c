@@ -19,6 +19,10 @@
 #include "accel/tcg/cpu-ldst.h"
 #include "hmx_state.h"
 
+#ifndef CONFIG_INT128
+#error "HMX FXP convert requires 128-bit integer support (CONFIG_INT128)"
+#endif
+
 static inline const HmxConfig *hmx_cfg_from_env(CPUHexagonState *env)
 {
     return &env_archcpu(env)->hmx_cfg;
@@ -778,4 +782,649 @@ uint32_t HELPER(hmx_fxp_load_tap)(CPUHexagonState *env)
         }
     }
     return 0;
+}
+
+/*
+ * FXP accumulator convert math (hmx_acc_shift/rectify/scale/bias,
+ * hmx_sat_to_max, hmx_u8_cvt): bit-exact rounding/rectify/saturation
+ * pipeline reverse-engineered from real hardware, not derivable from
+ * first principles -- ported as literally as possible rather than
+ * simplified, since there is no independent way to re-derive it.
+ */
+static inline int64_t hmx_acc_shift(int64_t acc_biased, int32_t exp,
+                                    int32_t sat, int32_t frac_bits,
+                                    int32_t int_bits)
+{
+    int32_t shift_acc = 32 - frac_bits;
+    int64_t acc_shifted = acc_biased << exp;
+    int64_t mask = ((int64_t)((1ULL << (frac_bits + int_bits)) - 1))
+                   << shift_acc;
+    if (sat) {
+        mask |= ((int64_t)((1ULL << 32) - 1)) << 32;
+    }
+    acc_shifted &= mask;
+    return acc_shifted;
+}
+
+static inline int64_t hmx_acc_rectify(int64_t acc_shifted, int16_t zeroing,
+                                      int16_t legacy, int64_t acc_biased,
+                                      uint16_t element_size,
+                                      int16_t disable_jam)
+{
+    int64_t acc_rectified = 0;
+    int64_t summarize_output = 0;
+    int64_t sign_bit = 0;
+    uint16_t frac_bits = element_size * 12;
+    int64_t summarization_bits = acc_shifted & 0xFFFFFFFE00000000LL;
+
+    if (acc_biased < 0) {
+        sign_bit = 0x400000000LL;
+    }
+    if (sign_bit) {
+        if (summarization_bits == (int64_t)0xFFFFFFFE00000000LL) {
+            summarize_output = 0x200000000LL;
+        }
+    } else {
+        if (summarization_bits) {
+            summarize_output = 0x200000000LL;
+        }
+    }
+
+    int64_t maskbits = ((1LL << (frac_bits + 1)) - 1) << (32 - frac_bits);
+    acc_shifted &= maskbits;
+    acc_shifted |= summarize_output;
+    acc_shifted |= sign_bit;
+
+    if (!legacy && !disable_jam && acc_shifted) {
+        acc_shifted |= 1LL << (31 - frac_bits);
+    }
+
+    if (((zeroing >= 4) || ((zeroing == 3) && sign_bit))
+        && !((zeroing == 7) && sign_bit)) {
+        acc_shifted &= (0x000000FFFFF00000LL | maskbits);
+    }
+
+    acc_shifted = (acc_shifted << 29) >> 29 >> (31 - frac_bits);
+
+    switch (zeroing) {
+    case 1:
+        acc_rectified = (acc_shifted > 0) ? 0 : acc_shifted;
+        break;
+    case 2:
+        acc_rectified = (acc_shifted < 0) ? 0 : acc_shifted;
+        break;
+    case 3:
+        if (acc_shifted != 0) {
+            acc_rectified = (acc_shifted >= 0) ? acc_shifted
+                                               : -acc_shifted - 1;
+        }
+        break;
+    case 4:
+        if (acc_biased != 0) {
+            acc_rectified = -acc_shifted - 1;
+        }
+        break;
+    case 5:
+        acc_rectified = (acc_biased >= 0) ? 0 : -acc_shifted - 1;
+        break;
+    case 6:
+        acc_rectified = (acc_biased <= 0) ? 0 : -acc_shifted - 1;
+        break;
+    case 7:
+        if (acc_biased != 0) {
+            acc_rectified = (acc_shifted >= 0) ? -acc_shifted - 1
+                                               : acc_shifted;
+        }
+        break;
+    default:
+        acc_rectified = acc_shifted;
+        break;
+    }
+
+    acc_rectified = acc_rectified << (31 - frac_bits);
+    return acc_rectified;
+}
+
+static inline __int128_t hmx_acc_scale(int64_t acc_rectified,
+                                       int64_t scale_cvt)
+{
+    return (__int128_t)scale_cvt * acc_rectified;
+}
+
+static inline int64_t hmx_acc_bias(__int128_t acc_scaled,
+                                   int32_t element_size,
+                                   uint32_t rnd_bit, int32_t frac_bits)
+{
+    int64_t ulp_bit = 64 - 8 * element_size - 3 - 1;
+    /* Zero-extend the ULP */
+    __int128_t ulp = (__int128_t)(uint64_t)((int64_t)rnd_bit << ulp_bit);
+    acc_scaled = acc_scaled + acc_scaled;
+    __int128_t acc_rnd = acc_scaled + ulp;
+    ulp_bit += 3;
+    int convert_width = 12;
+    return (int64_t)(acc_rnd >>
+        (ulp_bit + 1 - ((convert_width - 8) * element_size)));
+}
+
+static inline uint32_t hmx_sat_to_max(int64_t in, int32_t element_size,
+                                      int32_t sat)
+{
+    int convert_width = 12;
+    int64_t max_element = (1LL << (element_size * convert_width)) - 1;
+    uint32_t out;
+    if (sat) {
+        if (in < 0) {
+            out = 0;
+        } else if (in > max_element) {
+            out = (uint32_t)max_element;
+        } else {
+            out = (uint32_t)(in & max_element);
+        }
+    } else {
+        out = (uint32_t)(in & max_element);
+    }
+    return out;
+}
+
+/*
+ * hmx_u8_cvt: byte convert.
+ *
+ *   acc      - 32-bit accumulator value (sign-extended to 64-bit)
+ *   bias32   - input bias (signed 32-bit, from bias register [63:32])
+ *   exp      - exponent/shift amount (5-bit, [14:10])
+ *   zeroing  - shape function selector (3-bit)
+ *   sig      - scale value (unsigned 12-bit)
+ *   out_bias - output bias (unsigned 12-bit)
+ *   sat      - saturation enable (1=clamp to [0,max], 0=mask)
+ *   legacy   - 1 for the legacy combined convert+store instructions
+ */
+static uint32_t hmx_u8_cvt(int64_t acc, int32_t bias32, int16_t exp,
+                           int16_t zeroing, int16_t sig, uint16_t out_bias,
+                           int32_t sat, int16_t legacy)
+{
+    const int32_t element_size = 1;
+    const int32_t frac_bits = 12;
+    int64_t acc_biased = acc + (int64_t)bias32;
+
+    int32_t int_bits = 32;
+    int64_t acc_shifted = hmx_acc_shift(acc_biased, exp, sat,
+                                        frac_bits, int_bits);
+
+    int64_t acc_rectified = hmx_acc_rectify(acc_shifted, zeroing, legacy,
+                                            acc_biased, element_size, 0);
+
+    int64_t scale_cvt = ((int64_t)sig) << 20;
+    __int128_t acc_scaled = hmx_acc_scale(acc_rectified, scale_cvt);
+    int64_t acc_final = hmx_acc_bias(acc_scaled, element_size,
+                                     out_bias, frac_bits);
+
+    return hmx_sat_to_max(acc_final, element_size, sat);
+}
+
+/*
+ * hmx_acc_rnd: rounding-only variant of hmx_acc_bias(), used where the
+ * convert has no output-bias field to add (e.g. UH 2x1's feedback-off
+ * path, which uses rnd_bit instead).
+ */
+static inline int64_t hmx_acc_rnd(__int128_t acc_scaled,
+                                  int32_t element_size,
+                                  int32_t rnd_bit, int32_t frac_bits)
+{
+    int convert_width = 12;
+    int64_t ulp_bit = 64 - 8 * element_size - 1;
+    __int128_t ulp = (__int128_t)((int64_t)rnd_bit << ulp_bit);
+
+    (void)frac_bits;
+    acc_scaled = acc_scaled + acc_scaled;
+    __int128_t acc_rnd = acc_scaled + ulp;
+    return (int64_t)(acc_rnd >>
+        ((ulp_bit + 1) - ((convert_width - 8) * element_size)));
+}
+
+/*
+ * Split a 20-bit UH result into lo/hi 16-bit CVT buffer entries.
+ * lo = result[11:0] (12 bits); hi = result[19:8] aligned to bits
+ * [11:4] (12 bits, lower 4 zeroed).
+ */
+static inline uint16_t hmx_cvt_out_lo(uint32_t result)
+{
+    return (uint16_t)(result & 0xFFF);
+}
+
+static inline uint16_t hmx_cvt_out_hi(uint32_t result)
+{
+    return (uint16_t)((result >> 8) & 0xFF0);
+}
+
+/*
+ * The 2x1 convert's scale: the 12 bit scale of the bias register followed by
+ * 8 more bits.  From v85 these are bits [11:4] of the output bias field,
+ * which this convert has no other use for.
+ */
+static uint32_t hmx_u16_scale(uint16_t scale, uint64_t raw, bool extra_bits)
+{
+    uint32_t wide = (uint32_t)scale << 8;
+
+    if (extra_bits) {
+        wide |= hmx_bias_output_bias_unsigned(raw) >> 4;
+    }
+    return wide;
+}
+
+/*
+ * hmx_u16_cvt: unsigned halfword 16x8 (2x1) convert. Combines two
+ * adjacent spatial accumulators into a wider-precision value. Uses
+ * rounding (not output bias) per the reference.
+ */
+static uint32_t hmx_u16_cvt(int64_t acc_hl, int64_t acc_ll,
+                            int32_t bias32, int16_t exp,
+                            int16_t zeroing, uint32_t sig,
+                            uint16_t rnd_bit, int32_t sat,
+                            int16_t legacy, int16_t has_feedback,
+                            int16_t has_extra_acc_bits)
+{
+    const int32_t element_size = 2;
+    const int32_t frac_bits = 24;
+
+    int64_t acc_combined = acc_hl + (acc_ll >> 8);
+    int64_t acc_biased = acc_combined + (int64_t)bias32;
+
+    /*
+     * extra_8bit_acc (Rs[5]): the 8 LSBs dropped by (acc_ll >> 8) are
+     * reintroduced as extra precision below the binary point; the
+     * conversion only takes effect for exp > 8, otherwise the extra
+     * bits are truncated by the shift, so acc_biased_for_shift stays
+     * at the un-extended value. acc_biased (extended) still feeds
+     * rectify's sign/zero detection.
+     */
+    int64_t acc_biased_for_shift = acc_biased;
+    if (has_extra_acc_bits) {
+        uint32_t extra_8bits = (uint32_t)(acc_ll & 0xFF);
+        acc_biased = (acc_biased << 8) | extra_8bits;
+        if (exp > 8) {
+            acc_biased_for_shift = acc_biased;
+            exp -= 8;
+        }
+    }
+
+    int64_t acc_shifted = hmx_acc_shift(acc_biased_for_shift, exp, sat,
+                                        frac_bits, 32);
+    int64_t acc_rectified = hmx_acc_rectify(acc_shifted, zeroing, legacy,
+                                            acc_biased, element_size, 0);
+
+    int64_t scale_cvt = ((int64_t)sig) << 12;
+    __int128_t acc_scaled = hmx_acc_scale(acc_rectified, scale_cvt);
+    int64_t acc_final;
+    if (has_feedback) {
+        acc_final = hmx_acc_bias(acc_scaled, element_size,
+                                 rnd_bit, frac_bits);
+    } else {
+        acc_final = hmx_acc_rnd(acc_scaled, element_size,
+                                rnd_bit, frac_bits);
+    }
+
+    return hmx_sat_to_max(acc_final, element_size, sat);
+}
+
+/*
+ * hmx_u16x16_cvt: unsigned halfword 16x16 (2x2) convert. Combines four
+ * accumulator positions (2 spatial x 2 output channels) into a single
+ * wider-precision value. Uses output bias (unlike 2x1's rounding-only
+ * path), concatenated from two adjacent bias registers.
+ */
+static uint32_t hmx_u16x16_cvt(int64_t acc_hh, int64_t acc_hl,
+                               int64_t acc_lh, int64_t acc_ll,
+                               int64_t bias48, int16_t exp,
+                               int16_t zeroing, int32_t sig,
+                               uint32_t out_bias, int32_t sat,
+                               int16_t legacy)
+{
+    const int32_t element_size = 2;
+    const int32_t frac_bits = 24;
+
+    int64_t acc_combined = acc_ll +
+        ((acc_lh + acc_hl + (acc_hh << 8)) << 8);
+    /* Sign-extend bias48 from 48 bits */
+    bias48 = (bias48 << 16) >> 16;
+    int64_t acc_biased = (acc_combined + bias48) >> 16;
+
+    int64_t acc_shifted = hmx_acc_shift(acc_biased, exp, sat,
+                                        frac_bits, 32);
+    int64_t acc_rectified = hmx_acc_rectify(acc_shifted, zeroing, legacy,
+                                            acc_biased, element_size, 0);
+
+    /* 2x2 uses scale shifted by 10 (not 20 like 8x8 and 2x1) */
+    int64_t scale_cvt = (int64_t)sig << 10;
+    __int128_t acc_scaled = hmx_acc_scale(acc_rectified, scale_cvt);
+    int64_t acc_final = hmx_acc_bias(acc_scaled, element_size,
+                                     out_bias, frac_bits);
+
+    return hmx_sat_to_max(acc_final, element_size, sat);
+}
+
+/*
+ * The accumulator value a convert reads: the whole of it, or for :sc0 and
+ * :sc1 one sub-column, times 16.
+ *
+ * From v73 the whole value is the sum of the two sub-columns, each of them
+ * 32 bits wide, so it differs from `data` once mxshl has made 16 times the
+ * high part overflow.
+ */
+static int64_t hmx_fxp_acc_value(const HmxConfig *hmx_cfg,
+                                 const HmxAccFxp *acc, int s, int o,
+                                 int subcol)
+{
+    int32_t high, low;
+
+    if (hmx_cfg->hmx_fxp_cvt_pre_v73) {
+        return acc->data[s][o];
+    }
+    high = (uint32_t)acc->high[s][o] * 16;
+    low = (uint32_t)acc->data[s][o] - (uint32_t)high;
+
+    switch (subcol) {
+    case HMX_SUBCOL_LOW:
+        return (int32_t)((uint32_t)low * 16);
+    case HMX_SUBCOL_HIGH:
+        return high;
+    default:
+        return (int64_t)low + high;
+    }
+}
+
+/*
+ * The fixed-point convert before v73.  A bias register holds an exponent, a
+ * 10-bit scale fraction and a rounding bit in its low word and the input bias
+ * in its high word; the shape, output bias and extra scale bits of later
+ * versions are ignored.  The biased accumulator is shifted left by the
+ * exponent, and bits [31:lsb] of that are multiplied, unsigned, by the scale
+ * 1.frac.  The result is the top of the product, rounded half up if the
+ * rounding bit is set.  Saturation looks at the accumulator before the shift
+ * drops anything.
+ *
+ * Returns the element in bits [4 + 8 * element_size - 1:4], which is how the
+ * convert buffer is filled.
+ */
+static uint32_t hmx_fxp_cvt_pre_v73(int64_t acc, int exp, uint32_t frac,
+                                    int frac_width, bool rnd,
+                                    int element_size, bool sat)
+{
+    int out_bits = 8 * element_size;
+    int lsb = 32 - 12 * element_size;
+    uint32_t max = MAKE_64BIT_MASK(0, out_bits);
+    int shift = frac_width + 32 - out_bits;
+    uint32_t operand, result;
+    uint64_t product;
+
+    if (sat && acc < 0) {
+        return 0;
+    }
+    if (sat && acc >= (1LL << (32 - exp))) {
+        return max << 4;
+    }
+    operand = (uint32_t)((uint64_t)acc << exp) & ~MAKE_64BIT_MASK(0, lsb);
+    product = (uint64_t)operand * ((1u << frac_width) | frac);
+    if (rnd) {
+        product += 1ULL << (shift - 1);
+    }
+    result = product >> shift;
+    result = sat ? MIN(result, max) : result & max;
+    return result << 4;
+}
+
+/*
+ * A UH 2x2 result is for a pair of channels.  The convert leaves it in the
+ * odd one of the pair in the convert buffer, and its stores write one channel
+ * for each pair.
+ */
+static inline int hmx_2x2_channel(int o)
+{
+    return o * 2 + 1;
+}
+
+/*
+ * M8_mxcvt{l,r}[_dm]_[sat_]ub[_r] / M8_mxcvt{b,a}[_sat]_uh[_r] - legacy
+ * convert-and-store: convert the current FXP accumulator to bytes (UB)
+ * or halfwords (UH, combining adjacent spatial pairs) and store them
+ * to VTCM in one instruction.  UH2X2 combines 2x2
+ * spatial+channel blocks via hmx_u16x16_cvt(), with scale/output-bias
+ * concatenated from two adjacent bias registers rather than UH's
+ * single one.
+ */
+void HELPER(hmx_cvt_transfer)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
+                              uint32_t params)
+{
+    HmxState *hmx = env->hmx_state;
+    const HmxConfig *hmx_cfg = hmx_cfg_from_env(env);
+    int dir = HMX_UNPACK_CVT_DIR(params);
+    int fmt = HMX_UNPACK_CVT_FMT(params);
+    int relu = HMX_UNPACK_CVT_RELU(params);
+    int retain = HMX_UNPACK_CVT_RETAIN(params);
+    uintptr_t ra = GETPC();
+
+    g_assert(fmt == HMX_CVT_FMT_UB_SM || fmt == HMX_CVT_FMT_UB_DM ||
+             fmt == HMX_CVT_FMT_UH || fmt == HMX_CVT_FMT_UH2X2);
+
+    hmx_check_vtcm(env, rs, hmx_range_end(rs, rt, HMX_ACT_CROUTON_SIZE),
+                   MMU_DATA_STORE, 0, ra);
+
+    /* Legacy: always use bias set 0, no control bits from Rs. */
+    uint32_t bias_set = 0;
+    uint32_t store_base = rs & 0xFFFFF800;
+
+    HmxAccFxp *acc = &hmx->acc[hmx->current_acc_set].fxp_primary;
+    HmxCvtStateFxp *cvt = &hmx->cvt_fxp[0];
+
+    int s_start = 0, s_end = HMX_SPATIAL_DIM_FXP;
+
+    int is_sm_fmt = (fmt != HMX_CVT_FMT_UB_DM);
+    uint32_t spatial_mask = is_sm_fmt ? 0x783 : 0x7E0;
+    uint32_t tile_x_mask = (~rt) & spatial_mask;
+    uint32_t tile_y_mask = rt & spatial_mask;
+    uint32_t x_offset = rs & tile_x_mask;
+    uint32_t y_offset = rs & tile_y_mask;
+
+    /* Age pipeline: shift ages 2 <- 1, 1 <- 0 */
+    hmx->cvt_fxp[2] = hmx->cvt_fxp[1];
+    hmx->cvt_fxp[1] = hmx->cvt_fxp[0];
+
+    int32_t  bias_input[HMX_OUTPUT_CHANNELS];
+    int16_t  bias_exp[HMX_OUTPUT_CHANNELS];
+    int16_t  bias_shape[HMX_OUTPUT_CHANNELS];
+    int16_t  bias_scale[HMX_OUTPUT_CHANNELS];
+    uint16_t bias_out[HMX_OUTPUT_CHANNELS];
+
+    for (int o = 0; o < hmx_cfg->mx_cols; o++) {
+        uint64_t raw = hmx->bias_raw[bias_set][o];
+        bias_input[o] = hmx_bias_input_bias(raw);
+        bias_exp[o]   = (int16_t)hmx_bias_exponent(raw);
+        bias_shape[o] = (int16_t)hmx_bias_shape(raw);
+        bias_scale[o] = (int16_t)hmx_bias_scale(raw);
+        bias_out[o]   = hmx_bias_output_bias_unsigned(raw);
+    }
+
+    if (fmt == HMX_CVT_FMT_UH) {
+        /*
+         * UH 2x1: combine adjacent spatial pairs. Uses rnd_bit
+         * (BIAS[22]) instead of the full output bias.
+         */
+        for (int s = s_start; s < s_end; s += 2) {
+            for (int o = 0; o < hmx_cfg->mx_cols; o++) {
+                int64_t acc_ll = hmx_fxp_acc_value(hmx_cfg, acc, s, o,
+                                                HMX_SUBCOL_BOTH);
+                int64_t acc_hl = hmx_fxp_acc_value(hmx_cfg, acc, s + 1, o,
+                                                HMX_SUBCOL_BOTH);
+                uint64_t raw = hmx->bias_raw[bias_set][o];
+                uint16_t rnd = (raw >> 22) & 1;
+                uint32_t poly_scale = hmx_u16_scale(
+                    bias_scale[o], raw,
+                    hmx_cpu_version(env) >= HEX_VER_V85);
+
+                uint32_t result;
+
+                if (hmx_cfg->hmx_fxp_cvt_pre_v73) {
+                    result = hmx_fxp_cvt_pre_v73(
+                        acc_hl + (acc_ll >> 8) + bias_input[o], bias_exp[o],
+                        raw & 0x3FF, 10, rnd, 2, !relu);
+                } else {
+                    result = hmx_u16_cvt(
+                        acc_hl, acc_ll, bias_input[o], bias_exp[o],
+                        bias_shape[o], poly_scale, rnd,
+                        /* sat */ !relu, /* legacy */ 1,
+                        /* has_feedback */ 0, /* has_extra_acc_bits */ 0);
+                    result >>= 4;
+                }
+                cvt->data[s][o] = hmx_cvt_out_lo(result);
+                cvt->data[s + 1][o] = hmx_cvt_out_hi(result);
+            }
+        }
+    } else if (fmt == HMX_CVT_FMT_UH2X2) {
+        /*
+         * UH 2x2: combine 2x2 spatial+channel blocks. Scale and
+         * output bias are concatenated from adjacent bias registers.
+         */
+        for (int s = s_start; s < s_end; s += 2) {
+            for (int o = 0; o < hmx_cfg->mx_cols; o += 2) {
+                uint64_t raw_lo = hmx->bias_raw[bias_set][o];
+                uint64_t raw_hi = hmx->bias_raw[bias_set][o + 1];
+
+                int32_t ibias = hmx_bias_input_bias(raw_lo);
+                int16_t exp2 = (int16_t)hmx_bias_exponent(raw_lo);
+                int16_t shp = (int16_t)hmx_bias_shape(raw_lo);
+
+                uint32_t sig_lo = hmx_bias_scale(raw_lo);
+                uint32_t sigmsb_hi = !((raw_hi >> 16) & 1);
+                uint32_t sig_hi = raw_hi & 0x3FF;
+                uint32_t scale2 =
+                    (((sigmsb_hi << 10) | sig_hi) << 11) |
+                    (sig_lo & 0x7FF);
+
+                uint32_t bhi = (raw_hi >> 23) & 0xFF;
+                int32_t blo = hmx_bias_output_bias(raw_lo);
+                uint32_t obias2 = (uint32_t)((bhi << 12) + (blo & 0xFFF));
+
+                int64_t bias48 = (int64_t)ibias << 16;
+
+                int64_t acc_ll = hmx_fxp_acc_value(hmx_cfg, acc, s, o,
+                                                HMX_SUBCOL_BOTH);
+                int64_t acc_hl = hmx_fxp_acc_value(hmx_cfg, acc, s + 1, o,
+                                                HMX_SUBCOL_BOTH);
+                int64_t acc_lh = hmx_fxp_acc_value(hmx_cfg, acc, s, o + 1,
+                                                HMX_SUBCOL_BOTH);
+                int64_t acc_hh = hmx_fxp_acc_value(hmx_cfg, acc, s + 1, o + 1,
+                                                HMX_SUBCOL_BOTH);
+
+                uint32_t result;
+
+                if (hmx_cfg->hmx_fxp_cvt_pre_v73) {
+                    int64_t sum = acc_ll +
+                        ((acc_lh + acc_hl + (acc_hh << 8)) << 8) + bias48;
+                    /* The two channels' fractions make one of 20 bits. */
+                    uint32_t frac = ((raw_hi & 0x3FF) << 10) |
+                                    (raw_lo & 0x3FF);
+
+                    result = hmx_fxp_cvt_pre_v73(sum >> 16, exp2, frac, 20,
+                                                 (raw_lo >> 22) & 1, 2,
+                                                 !relu);
+                } else {
+                    result = hmx_u16x16_cvt(
+                        acc_hh, acc_hl, acc_lh, acc_ll,
+                        bias48, exp2, shp, scale2, obias2,
+                        /* sat */ !relu, /* legacy */ 1);
+                    result >>= 4;
+                }
+                cvt->data[s][o] = 0;
+                cvt->data[s + 1][o] = 0;
+                cvt->data[s][o + 1] = hmx_cvt_out_lo(result);
+                cvt->data[s + 1][o + 1] = hmx_cvt_out_hi(result);
+            }
+        }
+    } else {
+        /* UB convert (8x8 byte) */
+        for (int s = s_start; s < s_end; s++) {
+            for (int o = 0; o < hmx_cfg->mx_cols; o++) {
+                int64_t acc_combined = hmx_fxp_acc_value(hmx_cfg, acc, s, o,
+                                                          HMX_SUBCOL_BOTH);
+
+                /*
+                 * Legacy mode: sat = !relu (relu=0 -> saturate,
+                 * relu=1 -> mask/wrap), legacy=1 (disables jamming).
+                 */
+                uint32_t result;
+
+                if (hmx_cfg->hmx_fxp_cvt_pre_v73) {
+                    result = hmx_fxp_cvt_pre_v73(
+                        acc_combined + bias_input[o], bias_exp[o],
+                        hmx->bias_raw[bias_set][o] & 0x3FF, 10,
+                        (hmx->bias_raw[bias_set][o] >> 22) & 1, 1, !relu);
+                } else {
+                    result = hmx_u8_cvt(
+                        acc_combined, bias_input[o], bias_exp[o],
+                        bias_shape[o], bias_scale[o], bias_out[o],
+                        /* sat */ !relu, /* legacy */ 1);
+                }
+
+                cvt->data[s][o] = (uint16_t)result;
+            }
+        }
+    }
+
+    /*
+     * Store convert state to VTCM (respecting direction/split).  See
+     * the reference's HELPER(hmx_cvt_transfer) for the before/after
+     * split-point rationale; unchanged here.
+     */
+    int is_cm = (fmt == HMX_CVT_FMT_UB_DM);
+    int is_y_dir = (dir >= HMX_CVT_BOTTOM);
+    uint32_t split_mask = is_y_dir ? tile_y_mask : tile_x_mask;
+    uint32_t split_offset = is_y_dir ? y_offset : x_offset;
+    int split_before = (dir == HMX_CVT_LEFT || dir == HMX_CVT_BOTTOM);
+
+    for (int s = s_start; s < s_end; s++) {
+        uint32_t sp_addr = is_cm ? hmx_act_offset_cm(s, 0)
+                                 : hmx_act_offset_sm(s, 0);
+        uint32_t split_bits = sp_addr & split_mask;
+        if (split_before && split_bits >= split_offset) {
+            continue;
+        }
+        if (!split_before && split_bits < split_offset) {
+            continue;
+        }
+
+        /*
+         * The spatial position stored here is rotated by the offset, in x
+         * and in y separately.  The bits of a mask need not be contiguous:
+         * subtracting the masked values borrows across the gaps.
+         */
+        uint32_t acc_addr =
+            (((sp_addr & tile_x_mask) - x_offset) & tile_x_mask) |
+            (((sp_addr & tile_y_mask) - y_offset) & tile_y_mask);
+        int acc_s = is_cm ? (acc_addr >> 5)
+                          : (((acc_addr >> 7) << 2) | (acc_addr & 3));
+
+        /* Rows that wrapped around in y go dY further on. */
+        uint32_t row_base = store_base;
+        if ((sp_addr & tile_y_mask) < y_offset) {
+            row_base += rt & 0xFFFFF800;
+        }
+
+        int cols = fmt == HMX_CVT_FMT_UH2X2 ? hmx_cfg->mx_cols / 2
+                                            : hmx_cfg->mx_cols;
+        for (int o = 0; o < cols; o++) {
+            int offset = is_cm ? hmx_act_offset_cm(s, o)
+                               : hmx_act_offset_sm(s, o);
+            int ch = fmt == HMX_CVT_FMT_UH2X2 ? hmx_2x2_channel(o) : o;
+            uint8_t val = (cvt->data[acc_s][ch] >> 4) & 0xFF;
+            cpu_stb_data_ra(env, row_base + offset, val, ra);
+        }
+    }
+
+    /* Clear accumulator and flip acc set, unless retaining. */
+    if (!retain) {
+        for (int s = s_start; s < s_end; s++) {
+            memset(&acc->data[s], 0, sizeof(acc->data[s]));
+            memset(&acc->high[s], 0, sizeof(acc->high[s]));
+        }
+        hmx->current_acc_set ^= 1;
+    }
 }

@@ -277,6 +277,22 @@ static inline int hmx_compute_indices(int start, int stop, int inc,
 #define HMX_ACT_BLK_S  3
 #define HMX_ACT_BLK_D  4
 
+/* Convert direction (bits 1:0 of cvt_transfer params) */
+#define HMX_CVT_LEFT   0
+#define HMX_CVT_RIGHT  1
+#define HMX_CVT_BOTTOM 2
+#define HMX_CVT_ABOVE  3
+
+/* Convert output format (bits 6:4 of cvt_transfer params) */
+#define HMX_CVT_FMT_UB_SM  0
+#define HMX_CVT_FMT_UB_DM  1
+#define HMX_CVT_FMT_UH     2
+#define HMX_CVT_FMT_UH2X2  3
+
+/* Convert flags (bits 9:8 of cvt_transfer params) */
+#define HMX_CVT_RELU_BIT   8
+#define HMX_CVT_RETAIN_BIT 9
+
 /* Macros to pack/unpack helper parameters */
 #define HMX_PACK_WEI(type, mod)   ((type) | ((mod) << 8))
 #define HMX_UNPACK_WEI_TYPE(p)    ((p) & 0xFF)
@@ -292,5 +308,99 @@ static inline int hmx_compute_indices(int start, int stop, int inc,
 #define HMX_UNPACK_ACT_TYPE(p)    ((p) & 0xF)
 #define HMX_UNPACK_ACT_FMT(p)    (((p) >> 4) & 0xF)
 #define HMX_UNPACK_ACT_MOD(p)    (((p) >> 8) & 0xF)
+
+#define HMX_PACK_CVT(dir, fmt, relu, retain) \
+    ((dir) | ((fmt) << 4) | ((relu) << HMX_CVT_RELU_BIT) | \
+     ((retain) << HMX_CVT_RETAIN_BIT))
+#define HMX_UNPACK_CVT_DIR(p)    ((p) & 0xF)
+#define HMX_UNPACK_CVT_FMT(p)    (((p) >> 4) & 0xF)
+#define HMX_UNPACK_CVT_RELU(p)   (((p) >> HMX_CVT_RELU_BIT) & 1)
+#define HMX_UNPACK_CVT_RETAIN(p) (((p) >> HMX_CVT_RETAIN_BIT) & 1)
+
+/*
+ * Activation buffer address functions.
+ *
+ * Spatial major: byte for spatial s, channel c is at:
+ *   offset = (s[5:2] << 7) | (c[4:0] << 2) | s[1:0]
+ *
+ * Channel major: byte for spatial s, channel c is at:
+ *   offset = (s[5:0] << 5) | c[4:0]
+ */
+static inline int hmx_act_offset_sm(int s, int c)
+{
+    return ((s >> 2) << 7) | (c << 2) | (s & 3);
+}
+
+static inline int hmx_act_offset_cm(int s, int c)
+{
+    return (s << 5) | c;
+}
+
+/*
+ * Bias register field extraction from raw 64-bit value.
+ *
+ * Layout per spec (ch9_bias_reg):
+ *   [63:32] = Input bias (signed 32-bit)
+ *   [31]    = Scale[0]
+ *   [30:23] = ~Output bias[11:4]
+ *   [22]    = Output bias[3]
+ *   [21:19] = Output bias[2:0]
+ *   [18:17] = Shape[1:0]
+ *   [16]    = ~Scale[11]
+ *   [15]    = Shape[2]
+ *   [14:10] = Exponent[4:0]
+ *   [9:0]   = Scale[10:1]
+ */
+static inline int32_t hmx_bias_input_bias(uint64_t raw)
+{
+    /* The fixed-point converts use all of bits [63:32] as the input bias */
+    return (int32_t)(raw >> 32);
+}
+
+static inline int hmx_bias_exponent(uint64_t raw)
+{
+    return (raw >> 10) & 0x1F;
+}
+
+static inline int hmx_bias_shape(uint64_t raw)
+{
+    int s10 = (raw >> 17) & 0x3;  /* Shape[1:0] */
+    int s2 = (raw >> 15) & 0x1;   /* Shape[2] */
+    return (s2 << 2) | s10;
+}
+
+static inline uint32_t hmx_bias_scale(uint64_t raw)
+{
+    int bit0 = (raw >> 31) & 1;         /* Scale[0] = BIAS[31] */
+    int bits10_1 = raw & 0x3FF;         /* Scale[10:1] = BIAS[9:0] */
+    int bit11 = !((raw >> 16) & 1);     /* Scale[11] = ~BIAS[16] */
+    return (bit11 << 11) | (bits10_1 << 1) | bit0;
+}
+
+static inline int32_t hmx_bias_output_bias(uint64_t raw)
+{
+    int bits2_0 = (raw >> 19) & 0x7;    /* Out bias[2:0] = BIAS[21:19] */
+    int bit3 = (raw >> 22) & 1;         /* Out bias[3] = BIAS[22] */
+    uint32_t bits11_4 = (raw >> 23) & 0xFF; /* Out bias[11:4] = BIAS[30:23] */
+    int32_t ob = (bits11_4 << 4) | (bit3 << 3) | bits2_0;
+    /* Sign-extend from 12 bits */
+    if (ob & 0x800) {
+        ob |= 0xFFFFF000;
+    }
+    return ob;
+}
+
+static inline uint32_t hmx_bias_output_bias_unsigned(uint64_t raw)
+{
+    int bits2_0 = (raw >> 19) & 0x7;    /* Out bias[2:0] = BIAS[21:19] */
+    int bit3 = (raw >> 22) & 1;         /* Out bias[3] = BIAS[22] */
+    uint32_t bits11_4 = (raw >> 23) & 0xFF; /* Out bias[11:4] = BIAS[30:23] */
+    return (bits11_4 << 4) | (bit3 << 3) | bits2_0;
+}
+
+/* Sub-columns of a fixed-point accumulator that a convert reads. */
+#define HMX_SUBCOL_BOTH 0
+#define HMX_SUBCOL_LOW  1
+#define HMX_SUBCOL_HIGH 2
 
 #endif /* HEXAGON_HMX_STATE_H */

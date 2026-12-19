@@ -18,6 +18,7 @@ typedef struct HmxConfig {
     bool mx_group_conv;
     /* The low nibble of a weight is signed, the high one takes the carry */
     bool hmx_bth;
+    bool hmx_fxp_cvt_pre_v73;
 } HmxConfig;
 
 void hmx_init_config(HexagonCPU *cpu);

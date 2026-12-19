@@ -19,6 +19,8 @@ void hmx_init_config(HexagonCPU *cpu)
     hmx_cfg->mx_rows                = HMX_SPATIAL_DIM_FXP;
     hmx_cfg->mx_cols                = HMX_OUTPUT_CHANNELS;
     hmx_cfg->mx_group_conv          = ver >= HEX_VER_V73;
+    /* The fixed-point convert is also simpler before v73. */
+    hmx_cfg->hmx_fxp_cvt_pre_v73    = ver < HEX_VER_V73;
 
     g_assert(hmx_cfg->mx_rows != 0 && hmx_cfg->mx_rows <= HMX_SPATIAL_DIM_FXP);
     g_assert(hmx_cfg->mx_cols != 0 && hmx_cfg->mx_cols <= HMX_OUTPUT_CHANNELS);
