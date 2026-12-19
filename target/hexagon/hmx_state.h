@@ -58,15 +58,21 @@ typedef struct HmxAccFxp {
 } HmxAccFxp;
 
 /*
- * FP accumulator cell storage.  `xfp_data` is the bit-exact flat XFP
- * representation (HmxXfp, hmx_xfp.h) that the
- * hmx_matmul_fp_xfp()/hmx_fp_convert_xfp() path uses from v73 on.
+ * FP accumulator cell storage. `data` is a signed fixed-point value with
+ * its least significant bit at 2^-46, used with `ovf` and `carry` before v73
+ * by the hmx_matmul_fp_fixed()/hmx_fp_convert_fixed() path. `xfp_data` is
+ * the bit-exact flat XFP representation (HmxXfp, hmx_xfp.h) that the
+ * hmx_matmul_fp_xfp()/hmx_fp_convert_xfp() path uses from v73 on -- a
+ * different in-memory shape, not a reinterpretation of the same
+ * bits, so both fields coexist rather than aliasing via a union.
  * XFP "true zero" (status.zero=1, exp=-256) is NOT all-zero memory,
  * so xfp_data must always be initialized via hmx_fp_acc_zero(), never
  * memset() -- see hmx_helper.c.
  */
 typedef struct HmxAccFp {
     uint64_t data[HMX_SPATIAL_DIM_FP][HMX_OUTPUT_CHANNELS];
+    uint8_t ovf[HMX_SPATIAL_DIM_FP][HMX_OUTPUT_CHANNELS];
+    int32_t carry[HMX_SPATIAL_DIM_FP][HMX_OUTPUT_CHANNELS];
     HmxXfp xfp_data[HMX_SPATIAL_DIM_FP][HMX_OUTPUT_CHANNELS];
 } HmxAccFp;
 

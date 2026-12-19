@@ -41,7 +41,11 @@ void hmx_init_config(HexagonCPU *cpu)
     hmx_cfg->xfp_cvt_frac           = 13;
     hmx_cfg->xfp_cvt_exp            = 8;
     hmx_cfg->xfp_inexact_enable     = 1;
-    /* From v73 on, the bit-exact XFP MAC/convert path. */
+    /*
+     * From v73 on, the bit-exact XFP MAC/convert path
+     * (hmx_matmul_fp_xfp()/hmx_fp_convert_xfp()). Before that, the
+     * fixed-point one.
+     */
     hmx_cfg->hmx_fp_uses_xfp        = ver >= HEX_VER_V73;
     /* The fixed-point convert is also simpler before v73. */
     hmx_cfg->hmx_fxp_cvt_pre_v73    = ver < HEX_VER_V73;

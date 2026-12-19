@@ -10,6 +10,7 @@
 #include "qemu/osdep.h"
 #include "qemu/host-utils.h"
 #include "qemu/memalign.h"
+#include "qemu/int128.h"
 #include "cpu.h"
 #include "macros.h"
 #include "exec/helper-proto.h"
@@ -893,6 +894,425 @@ uint32_t HELPER(hmx_fxp_load_tap)(CPUHexagonState *env)
 }
 
 /*
+ * Before v73 the FP accumulator is 64-bit fixed point with its least
+ * significant bit at 2^-46, so it covers [-2^17, 2^17).  Exponent 31 of an
+ * FP16 operand is an ordinary exponent: there is no Inf or NaN.
+ *
+ * Each product is checked against that range.  The sum is checked once for
+ * each pair of input channels (2n, 2n + 1), or after each channel when the
+ * rate is 1, so it may leave the range and come back within a pair.
+ * Meanwhile HmxAccFp.carry holds what does not fit, in units of 2^64.
+ *
+ * Overflow is sticky: the sum of an overflowed accumulator is not checked
+ * again, but a product which by itself overflows still adds its sign to the
+ * overflow.  These are the bits of HmxAccFp.ovf.
+ */
+#define HMX_FP_FIX_OVF_POS 1
+#define HMX_FP_FIX_OVF_NEG 2
+
+/* v >> n, for n > 0, rounded to nearest with ties to even */
+static uint64_t hmx_round_shift(uint64_t v, int n)
+{
+    uint64_t half, rem, q;
+
+    if (n >= 64) {
+        /* No caller has v above half of 2^64 */
+        return 0;
+    }
+    half = UINT64_C(1) << (n - 1);
+    rem = v & MAKE_64BIT_MASK(0, n);
+    q = v >> n;
+    return q + (rem > half || (rem == half && (q & 1)));
+}
+
+/* At the end of a pair of input channels: did the sum leave the range? */
+static void hmx_fp_fix_check(uint8_t *ovf, int32_t *carry)
+{
+    if (*carry && !*ovf) {
+        *ovf = *carry > 0 ? HMX_FP_FIX_OVF_POS : HMX_FP_FIX_OVF_NEG;
+    }
+    *carry = 0;
+}
+
+/*
+ * Add the FP16 product a * b, rounded to the accumulator's least
+ * significant bit.
+ */
+static void hmx_fp_fix_mac(uint64_t *acc, uint8_t *ovf, int32_t *carry,
+                           uint16_t a, uint16_t b)
+{
+    uint32_t exp_a = extract32(a, 10, 5);
+    uint32_t exp_b = extract32(b, 10, 5);
+    uint64_t sig = (uint64_t)(extract32(a, 0, 10) | (exp_a ? 0x400 : 0)) *
+                   (extract32(b, 0, 10) | (exp_b ? 0x400 : 0));
+    /* The product is sig * 2^(shift - 46) */
+    int shift = (int)MAX(exp_a, 1) + (int)MAX(exp_b, 1) - 4;
+    bool sign = (a ^ b) & 0x8000;
+    Int128 prod;
+    uint64_t lo;
+    int64_t sum, hi;
+
+    if (shift < 0) {
+        prod = int128_make64(hmx_round_shift(sig, -shift));
+    } else {
+        prod = int128_lshift(int128_make64(sig), shift);
+    }
+    if (sign) {
+        prod = int128_neg(prod);
+    }
+
+    /* Split the product into hi * 2^64 + (int64_t)lo */
+    lo = int128_getlo(prod);
+    hi = int128_gethi(prod) + (lo >> 63);
+    if (hi) {
+        *ovf |= sign ? HMX_FP_FIX_OVF_NEG : HMX_FP_FIX_OVF_POS;
+    }
+    if (sadd64_overflow(*acc, lo, &sum)) {
+        hi += (int64_t)lo < 0 ? -1 : 1;
+    }
+    *acc = sum;
+    *carry += hi;
+}
+
+/*
+ * Convert one accumulator to FP16, with the bias register as it is before
+ * v73 (the high word is not used):
+ *   [5:0]    signed exponent of a power of two scale
+ *   [10:6]   saturation: lowers the largest exponent of the result
+ *   [15:11]  more significand bits of the output bias
+ *   [31:16]  FP16 output bias, added before the scale
+ */
+static uint16_t hmx_fp_fix_convert(uint64_t acc, uint8_t ovf, uint32_t bias)
+{
+    /* -32 acts as -31 */
+    int shift = MAX(sextract32(bias, 0, 6), -31);
+    uint16_t max = ((31 - extract32(bias, 6, 5)) << 10) | 0x3FF;
+    uint32_t exp = extract32(bias, 26, 5);
+    uint64_t sig = (extract32(bias, 16, 10) << 5) | extract32(bias, 11, 5) |
+                   (exp ? 1 << 15 : 0);
+    uint64_t out_bias = sig << (MAX(exp, 1) + 16);
+    uint16_t sign;
+    uint64_t mag, n;
+    int64_t sum;
+    int e, rshift;
+
+    if (ovf & HMX_FP_FIX_OVF_NEG) {
+        return 0x8000 | max;
+    }
+    if (ovf & HMX_FP_FIX_OVF_POS) {
+        return max;
+    }
+
+    /* Unlike the accumulation, this sum wraps around. */
+    sum = acc + (bias & 0x80000000 ? -out_bias : out_bias);
+    if (sum == 0) {
+        return 0;
+    }
+    sign = sum < 0 ? 0x8000 : 0;
+    mag = sum < 0 ? -(uint64_t)sum : sum;
+
+    /* Round mag * 2^(shift - 46) to FP16, ties to even. */
+    e = MAX(63 - clz64(mag) + shift - 46, -14);
+    if (e > 16) {
+        return sign | max;
+    }
+    rshift = e - 10 - shift + 46;
+    n = rshift > 0 ? hmx_round_shift(mag, rshift) : mag << -rshift;
+    return sign | MIN(((e + 14) << 10) + n, max);
+}
+
+/*
+ * FP spatial MAC, fixed-point-accumulator path (before v73). Same
+ * tap/spatial-mask addressing as the integer multiply, but FP16
+ * activations pack 2 bytes per spatial slot (half the density of FXP's
+ * 1 byte/slot), so only even raw spatial positions map to a valid
+ * fp_spatial cell.
+ */
+static void hmx_fp_spatial_mac_fixed(
+    HmxState *hmx, const uint16_t *wei,
+    const uint8_t *act_fp,
+    int y_count, int x_count,
+    const int *intra_y_array, const int *intra_x_array,
+    int y_tap, int x_tap,
+    int32_t tile_x_mask, int32_t tile_y_mask,
+    int ch_addr, int drop, int deep,
+    int current_acc, int format_mask,
+    int input_channel_raw, bool check_each)
+{
+    for (int iy = 0; iy < y_count; iy++) {
+        int intra_y = intra_y_array[iy];
+        int32_t y_ovf = 0;
+        int32_t act_y = hmx_inc_with_spatial_mask_ovf(
+            y_tap, intra_y, tile_y_mask, &y_ovf);
+        act_y = (act_y & 0x7FFFFFFF) + y_ovf * 0x800;
+
+        for (int ix = 0; ix < x_count; ix++) {
+            int intra_x = intra_x_array[ix];
+            int32_t x_ovf = 0;
+            int32_t output_idx = hmx_inc_with_spatial_mask_ovf(
+                x_tap, intra_x, tile_x_mask, &x_ovf);
+            int acc_sel = x_ovf
+                ? (current_acc ^ 1) & 1
+                : current_acc & 1;
+
+            output_idx |= intra_y;
+
+            int spatial = ((output_idx >> 5) & ~format_mask)
+                        | (output_idx & format_mask);
+
+            if (x_ovf && (drop || deep)) {
+                continue;
+            }
+
+            if (spatial & 1) {
+                continue;
+            }
+            int fp_spatial = spatial >> 1;
+            if (fp_spatial < 0 || fp_spatial >= HMX_SPATIAL_DIM_FP) {
+                continue;
+            }
+
+            int32_t act_idx = (act_y + intra_x + ch_addr) & 0xFFF;
+            uint16_t act = lduw_le_p(act_fp + (act_idx & ~1));
+
+            HmxAccFp *acc = &hmx->acc[acc_sel].fp_primary;
+
+            for (int o = 0; o < HMX_OUTPUT_CHANNELS; o++) {
+                uint8_t *ovf = &acc->ovf[fp_spatial][o];
+                int32_t *carry = &acc->carry[fp_spatial][o];
+
+                if (!check_each && !(input_channel_raw & 1)) {
+                    hmx_fp_fix_check(ovf, carry);
+                }
+                hmx_fp_fix_mac(&acc->data[fp_spatial][o], ovf, carry, act,
+                               wei[o]);
+                if (check_each || (input_channel_raw & 1)) {
+                    hmx_fp_fix_check(ovf, carry);
+                }
+            }
+        }
+    }
+}
+
+/*
+ * M8_mxmem_wei_hf - FP weight load + matrix multiply against the
+ * activation latched by the preceding act-load instruction, fixed-point-
+ * accumulator path (!hmx_cfg->hmx_fp_uses_xfp, i.e. before v73).  There
+ * is no BF16, F8 or group convolution on these versions, and they do not
+ * negate the weights for Rs[5].
+ *
+ * Unlike the FXP path, weight-vector validity is a plain Rt-derived
+ * bound (no MAC-cycle-budget/decompression-buffer clamp -- the
+ * reference doesn't apply hmx_fxp_max_valid_vec()-style limits here).
+ */
+static void hmx_matmul_fp_fixed(CPUHexagonState *env, uint32_t rs,
+                                uint32_t rt, uint32_t params, uintptr_t ra)
+{
+    HmxState *hmx = env->hmx_state;
+
+    hmx_flush_acc_clear(env, hmx);
+
+    int wei_mod = HMX_UNPACK_MOD(params);
+    int current_acc = hmx->current_fp_acc_set;
+    const HmxConfig *hmx_cfg = hmx_cfg_from_env(env);
+
+    int wei_type = HMX_UNPACK_WEI_TYPE(params);
+
+    /* FXP and FP use the same mx_cols-sized VTCM weight mapping. */
+    uint32_t wei_base = rs & ~(hmx_cfg->mx_cols * HMX_OUTPUT_WORD_BYTES - 1);
+    int max_valid_vec = rt / (hmx_cfg->mx_cols * HMX_OUTPUT_WORD_BYTES);
+
+    hmx->is_bf16 = false;
+
+    HmxUndo undo;
+    hmx_undo_begin(&undo, hmx, &hmx->acc[current_acc].fp_primary.data,
+                   wei_mod == HMX_MOD_DR
+                       ? NULL : &hmx->acc[current_acc ^ 1].fp_primary.data,
+                   sizeof(hmx->acc[0].fp_primary.data));
+
+    uint32_t x_start = 0;
+    uint32_t x_stop = 0;
+    int x_dilate = 0;
+    int deep = 0;
+    int drop = 0;
+
+    switch (wei_mod) {
+    case HMX_MOD_NORMAL:
+        x_stop = hmx->fx;
+        break;
+    case HMX_MOD_SINGLE:
+        x_start = hmx->fx;
+        x_stop = hmx->fx;
+        break;
+    case HMX_MOD_DR:
+        x_stop = hmx->fx;
+        drop = 1;
+        break;
+    case HMX_MOD_DP:
+        deep = 1;
+        x_stop = 0;
+        break;
+    case HMX_MOD_ABOVE:
+        x_start = hmx->fx;
+        x_stop = hmx->tile_x_mask;
+        break;
+    case HMX_MOD_DI:
+        x_stop = hmx->fx;
+        x_dilate = 1;
+        break;
+    }
+
+    int format_offset = hmx->format_offset;
+    int32_t tile_x_mask = hmx->tile_x_mask;
+    int32_t tile_y_mask = hmx->tile_y_mask;
+    int32_t tile_x_mask_msb = tile_x_mask | (1 << 31);
+    int32_t tile_y_mask_msb = tile_y_mask | (1 << 31);
+    int32_t tile_x_inc = hmx->tile_x_inc;
+    int32_t tile_y_inc = hmx->tile_y_inc;
+    int format_mask = (1 << format_offset) - 1;
+
+    int x_tap_array[HMX_MAX_TAP_ARRAY];
+    int y_tap_array[HMX_MAX_TAP_ARRAY];
+    int intra_x_array[HMX_MAX_TAP_ARRAY];
+    int intra_y_array[HMX_MAX_TAP_ARRAY];
+
+    int x_tap_count = hmx_compute_indices(
+        x_start, x_stop, tile_x_inc, tile_x_mask_msb,
+        x_dilate, x_tap_array, HMX_MAX_TAP_ARRAY);
+    int y_tap_count = hmx_compute_indices(
+        hmx->y_start, hmx->y_stop, tile_y_inc, tile_y_mask_msb,
+        hmx->y_dilate, y_tap_array, HMX_MAX_TAP_ARRAY);
+    int x_count = hmx_compute_indices(
+        0, 0x7FFFFFFF, tile_x_inc, tile_x_mask_msb,
+        0, intra_x_array, HMX_MAX_TAP_ARRAY);
+    int y_count = hmx_compute_indices(
+        0, 0x7FFFFFFF, tile_y_inc, tile_y_mask_msb,
+        0, intra_y_array, HMX_MAX_TAP_ARRAY);
+
+    int ch_start = hmx->ch_start;
+    int ch_stop = hmx->ch_stop;
+
+    /*
+     * FP activations are loaded into act_buffer in raw crouton layout;
+     * read a little-endian halfword at the even byte offset.
+     */
+    const uint8_t *act_fp = hmx->act_buffer;
+
+    int wgt_stream_idx = 0;
+    /* HF: 2 input channels per 128B vector; F8: 4. */
+    const int cpv = (wei_type == HMX_WEI_HF) ? 2 : 4;
+    uint32_t wei_words[HMX_OUTPUT_CHANNELS];
+    int prev_vec_idx = -1;
+
+    int num_deep_blk = deep ? 2 : 1;
+    /* Past the limit, the last one read ends the channel range. */
+    int num_croutons = MIN(hmx->blocks, HMX_FP_MAX_CROUTONS);
+    uint32_t act_base = hmx->act_rs & 0xFFFFF800;
+
+    /* The channel loop advances a batch of 8 at a time, or of 4. */
+    const int rate = hmx_cfg->mx_fp_rate == 8 ? 8 : 4;
+    int input_ch_stride = 1 << format_offset;
+    int input_channels = hmx_cfg->mx_fp_cols << format_offset;
+
+    for (int crouton_idx = 0; crouton_idx < num_croutons; crouton_idx++) {
+        if (num_croutons > 1) {
+            hmx_reload_act_crouton(env, hmx, act_base, crouton_idx,
+                                   hmx->act_type, &undo, ra);
+        }
+
+        int crouton_ch_start, crouton_ch_stop;
+        hmx_crouton_ch_range(crouton_idx, num_croutons, ch_start, ch_stop,
+                             &crouton_ch_start, &crouton_ch_stop);
+
+        int input_ch_start = crouton_ch_start << format_offset;
+        int input_ch_end = crouton_ch_stop << format_offset;
+        if (num_croutons > 1 && crouton_idx != num_croutons - 1) {
+            input_ch_end = input_channels;
+        }
+
+        /*
+         * The channels multiplied, which need not be whole batches of the
+         * loop below: its other lanes add nothing and do not use up the
+         * weight stream.
+         */
+        int ch_first = crouton_ch_start & ~3;
+        int ch_limit = ROUND_UP(input_ch_end >> format_offset, 4);
+
+        if (rate == 8) {
+            int align_mask = 0xfff8 << format_offset;
+
+            input_ch_start &= align_mask;
+            input_ch_end = (input_ch_end & 0x1f)
+                ? ((input_ch_end + 32) & align_mask)
+                : (input_ch_end & align_mask);
+        }
+
+        for (int ytd = 0; ytd < y_tap_count; ytd++) {
+            int y_tap = y_tap_array[ytd];
+
+            for (int deep_blk = 0; deep_blk < num_deep_blk; deep_blk++) {
+                for (int xtd = 0; xtd < x_tap_count; xtd++) {
+                    int x_tap = x_tap_array[xtd];
+
+                    for (int input_ch_idx = input_ch_start;
+                         input_ch_idx < input_ch_end;
+                         input_ch_idx += rate * input_ch_stride) {
+                        /* The weight stream counts the channels summed. */
+                        if (wgt_stream_idx >= HMX_FP_MAX_CHANNELS) {
+                            return;
+                        }
+
+                        for (int lane = 0; lane < rate; lane++) {
+                            int ch_addr = input_ch_idx +
+                                          lane * input_ch_stride;
+                            int input_channel_raw = ch_addr >> format_offset;
+                            int vec_idx = wgt_stream_idx / cpv;
+
+                            if (input_channel_raw < ch_first ||
+                                input_channel_raw >= ch_limit) {
+                                continue;
+                            }
+
+                            if (vec_idx <= max_valid_vec &&
+                                wgt_stream_idx < HMX_FP_MAX_CHANNELS) {
+                                if (vec_idx != prev_vec_idx) {
+                                    hmx_preload_weight_vec(
+                                        hmx_cfg, env, wei_base, vec_idx,
+                                        wei_words, &undo, ra);
+                                    prev_vec_idx = vec_idx;
+                                }
+
+                                uint16_t wei[HMX_OUTPUT_CHANNELS];
+                                int sub_idx = wgt_stream_idx % cpv;
+                                for (int o = 0; o < HMX_OUTPUT_CHANNELS; o++) {
+                                    wei[o] = extract32(wei_words[o],
+                                                       sub_idx * 16, 16);
+                                }
+
+                                hmx_fp_spatial_mac_fixed(
+                                    hmx, wei, act_fp,
+                                    y_count, x_count,
+                                    intra_y_array, intra_x_array,
+                                    y_tap, x_tap,
+                                    tile_x_mask, tile_y_mask,
+                                    ch_addr, drop, deep,
+                                    current_acc, format_mask,
+                                    input_channel_raw,
+                                    hmx_cfg->mx_fp_rate == 1);
+                            }
+                            wgt_stream_idx++;
+                        }
+                    }
+                }
+                if (deep) {
+                    current_acc = (current_acc ^ 1) & 1;
+                }
+            }
+        }
+    }
+}
+
+/*
  * Extract one weight column set for the XFP path
  * (hmx_cfg->hmx_fp_uses_xfp): 2 weights per 32-bit word, left as raw
  * FP16/BF16 since hmx_fp_spatial_mac_xfp() does the bit-exact XFP decode.
@@ -1058,11 +1478,11 @@ static void hmx_fp_spatial_mac_xfp(
 }
 
 /*
- * M8_mxmem_wei_hf - FP weight load + matrix multiply, bit-exact XFP MAC
- * path (hmx_cfg->hmx_fp_uses_xfp).  The tap/channel/group loop nest is that
- * of HELPER(hmx_matmul_fxp), but the innermost MAC goes through
- * hmx_fp_spatial_mac_xfp()'s rate-8 product cache + hmx_xfp_batch8() reduce
- * instead of a running integer sum.
+ * M8_mxmem_wei_{hf,f8} - FP weight load + matrix multiply, bit-exact
+ * XFP MAC path (hmx_cfg->hmx_fp_uses_xfp). Structurally the same tap/
+ * channel/group loop nest as hmx_matmul_fp_fixed(), but the innermost MAC
+ * goes through hmx_fp_spatial_mac_xfp()'s rate-8 product cache +
+ * hmx_xfp_batch8() reduce instead of a running fixed-point sum.
  *
  * The "valid_fp8_batch" handling below is a real hardware quirk, not
  * an approximation: from v75 a rate-8 batch that started with a weight
@@ -1433,7 +1853,12 @@ fp_wgt_advance:
     }
 }
 
-/* M8_mxmem_wei_hf: the FP matrix multiply, on v73 and later. */
+/*
+ * M8_mxmem_wei_{hf,f8} dispatcher: dispatch by CPU revision
+ * (hmx_config.c's hmx_fp_uses_xfp). Before v73,
+ * hmx_matmul_fp_fixed(); then the bit-exact XFP path,
+ * hmx_matmul_fp_xfp().
+ */
 void HELPER(hmx_matmul_fp)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
                            uint32_t params)
 {
@@ -1451,6 +1876,8 @@ void HELPER(hmx_matmul_fp)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
 
     if (hmx_cfg->hmx_fp_uses_xfp) {
         hmx_matmul_fp_xfp(env, rs, rt, params, ra);
+    } else {
+        hmx_matmul_fp_fixed(env, rs, rt, params, ra);
     }
 }
 
@@ -2306,7 +2733,36 @@ static void hmx_cvt_pipeline_begin(HmxState *hmx, int fb_dst, uint32_t cur_pc)
 }
 
 /*
- * XFP FP convert path (v73 and later, hmx_cfg->hmx_fp_uses_xfp).
+ * The FP accumulator convert before v73, which only the legacy
+ * convert-and-store instructions reach.  FP16 output is written into the
+ * shared cvt_future_fxp pipeline via hmx_fp_split_to_fxp().
+ */
+static void hmx_fp_convert_fixed(CPUHexagonState *env, HmxState *hmx,
+                                 int acc_set, int relu)
+{
+    HmxAccFp *acc_fp = &hmx->acc[acc_set & 1].fp_primary;
+    const HmxConfig *hmx_cfg = hmx_cfg_from_env(env);
+
+    for (int o = 0; o < (int)hmx_cfg->mx_fp_cols; o++) {
+        uint32_t bias = hmx->bias_raw[0][o];
+
+        for (int s = 0; s < HMX_SPATIAL_DIM_FP; s++) {
+            hmx_fp_fix_check(&acc_fp->ovf[s][o], &acc_fp->carry[s][o]);
+            uint16_t result = hmx_fp_fix_convert(acc_fp->data[s][o],
+                                                 acc_fp->ovf[s][o], bias);
+
+            if (relu && (result & 0x8000)) {
+                result = 0;
+            }
+            hmx_fp_split_to_fxp(&hmx->cvt_future_fxp, s, o,
+                                (uint32_t)result << 4);
+        }
+    }
+}
+
+/*
+ * XFP FP convert path (v73 and later, hmx_cfg->hmx_fp_uses_xfp). Earlier
+ * versions call hmx_fp_convert_fixed() instead.
  */
 
 /*
@@ -2477,8 +2933,9 @@ static uint32_t hmx_cvt_col_apply(const HmxConfig *hmx_cfg,
 }
 
 /*
- * M8_cvt_rs_hf, XFP path, dispatched when hmx_cfg->hmx_fp_uses_xfp (see
- * HELPER(hmx_cvt_rs)).
+ * M8_cvt_rs_{hf,f8}, XFP path -- the bit-exact counterpart of
+ * hmx_fp_convert_fixed() above, dispatched instead of it when
+ * hmx_cfg->hmx_fp_uses_xfp (see HELPER(hmx_cvt_rs)'s HF/F8 cases).
  * Reads the flat XFP accumulator (HmxAccFp.xfp_data, populated by
  * hmx_matmul_fp_xfp()) rather than the fixed-point `data` field.
  *
@@ -2873,6 +3330,8 @@ static void hmx_fp_convert_hf(CPUHexagonState *env, HmxState *hmx,
     } else if (hmx_cfg_from_env(env)->hmx_fp_uses_xfp) {
         hmx_fp_convert_xfp(env, hmx, hmx->current_fp_acc_set, relu, bias_sel,
                            maxnorm, is_bf16_out, fb_dst, fb_limit, fp_rnd);
+    } else {
+        hmx_fp_convert_fixed(env, hmx, hmx->current_fp_acc_set, relu);
     }
 }
 

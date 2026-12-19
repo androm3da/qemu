@@ -113,8 +113,13 @@ tests += {
   # Run again for v81 below: the FP multiply differs.
   'hmx_limits.c': {'cflags': [cflags, '-mv73'],
                    'qemu_args': ['-cpu', 'v73']},
+  'hmx_fp_v68.c': {'cflags': [cflags, '-mv68'],
+                   'qemu_args': ['-cpu', 'v68']},
   'hmx_fxp_v68.c': {'cflags': [cflags, '-mv68'],
                     'qemu_args': ['-cpu', 'v68']},
+  # Run again on v73 and v81 below: the multiplies differ.
+  'hmx_split_loads.c': {'cflags': [cflags, '-mv68'],
+                        'qemu_args': ['-cpu', 'v68']},
   'invalid-encoding.c': {'cflags': cflags, 'qemu_args': ['-cpu', 'v85']},
   'invalid-slots.c': {'cflags': cflags},
   'icinva.c': {'cflags': cflags},
@@ -191,6 +196,12 @@ tests += {
 
 tests += [
   {
+    'hmx_fp_v68.c': {
+      'qemu_args': ['-cpu', 'v69'],
+      'test_name': 'hmx_fp_v68-v69',
+    },
+  },
+  {
     # .uh:2x2 needs v69.
     'hmx_fxp_v68.c': {
       'cflags': [cflags, '-mv69'],
@@ -229,6 +240,20 @@ tests += [
       'cflags': [cflags, '-mv81', '-DHMX_ARCH=85'],
       'qemu_args': ['-cpu', 'v85'],
       'exe_name': 'hmx_subcol-v85',
+    },
+  },
+  {
+    'hmx_split_loads.c': {
+      'cflags': [cflags, '-mv73'],
+      'qemu_args': ['-cpu', 'v73'],
+      'exe_name': 'hmx_split_loads-v73',
+    },
+  },
+  {
+    'hmx_split_loads.c': {
+      'cflags': [cflags, '-mv81'],
+      'qemu_args': ['-cpu', 'v81'],
+      'exe_name': 'hmx_split_loads-v81',
     },
   },
   {
@@ -384,6 +409,20 @@ tests += [
       'cflags': [cflags, '-mv75', '-DEXPECT=0xbb56e620'],
       'qemu_args': ['-cpu', 'v75,hmx-fp-rate=2'],
       'exe_name': 'hmx_fp_fill-v75-rate2',
+    },
+  },
+  {
+    'hmx_fp_fixed_rate.c': {
+      'cflags': [cflags, '-mv69', '-DEXPECT=0x730b8bbe'],
+      'qemu_args': ['-cpu', 'v69'],
+      'exe_name': 'hmx_fp_fixed_rate-v69',
+    },
+  },
+  {
+    'hmx_fp_fixed_rate.c': {
+      'cflags': [cflags, '-mv69', '-DEXPECT=0x4a16a8d3'],
+      'qemu_args': ['-cpu', 'v69,hmx-fp-rate=1'],
+      'exe_name': 'hmx_fp_fixed_rate-v69-rate1',
     },
   },
   {

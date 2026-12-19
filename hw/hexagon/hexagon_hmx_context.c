@@ -44,7 +44,7 @@ static const VMStateDescription vmstate_hmx_acc_fxp = {
 
 static const VMStateDescription vmstate_hmx_acc_fp = {
     .name = "hexagon_hmx_acc_fp",
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT64_2DARRAY(data, HmxAccFp, HMX_SPATIAL_DIM_FP,
@@ -52,6 +52,10 @@ static const VMStateDescription vmstate_hmx_acc_fp = {
         VMSTATE_STRUCT_2DARRAY(xfp_data, HmxAccFp, HMX_SPATIAL_DIM_FP,
                                HMX_OUTPUT_CHANNELS, 2, vmstate_hmx_xfp,
                                HmxXfp),
+        VMSTATE_UINT8_2DARRAY_V(ovf, HmxAccFp, HMX_SPATIAL_DIM_FP,
+                                HMX_OUTPUT_CHANNELS, 3),
+        VMSTATE_2DARRAY(carry, HmxAccFp, HMX_SPATIAL_DIM_FP,
+                        HMX_OUTPUT_CHANNELS, 3, vmstate_info_int32, int32_t),
         VMSTATE_END_OF_LIST()
     },
 };
