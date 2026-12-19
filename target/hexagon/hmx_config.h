@@ -10,6 +10,7 @@
 
 typedef struct HmxConfig {
     bool hmx_present;
+    uint32_t mx_cols;
 } HmxConfig;
 
 void hmx_init_config(HexagonCPU *cpu);

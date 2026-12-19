@@ -44,6 +44,13 @@ extern const char * const hexagon_sregnames[];
 extern const char * const hexagon_gregnames[];
 #endif
 
+#ifndef CONFIG_USER_ONLY
+bool hexagon_hmx_vtcm_ok(CPUHexagonState *env, uint32_t va, uint32_t end,
+                         MMUAccessType access_type, uintptr_t ra);
+void G_NORETURN hexagon_hmx_fault(CPUHexagonState *env, uint32_t va, int slot,
+                                  uintptr_t ra);
+#endif
+
 void G_NORETURN do_raise_exception(CPUHexagonState *env,
         uint32_t exception,
         uint32_t PC,

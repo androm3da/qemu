@@ -17,10 +17,13 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/memalign.h"
 #include "qemu/qemu-print.h"
 #include "qemu/cutils.h"
+#include "qemu/units.h"
 #include "cpu.h"
 #include "internal.h"
+#include "accel/tcg/probe.h"
 #include "exec/cputlb.h"
 #include "exec/translation-block.h"
 #include "qapi/error.h"
@@ -67,6 +70,8 @@ static ObjectClass *hexagon_cpu_class_by_name(const char *cpu_model)
 
 static const Property hexagon_cpu_properties[] = {
 #ifndef CONFIG_USER_ONLY
+    DEFINE_PROP_UINT64("vtcm-base", HexagonCPU, vtcm_base, 0),
+    DEFINE_PROP_UINT32("vtcm-size-kb", HexagonCPU, vtcm_size_kb, 0),
     DEFINE_PROP_LINK("tlb", HexagonCPU, tlb, TYPE_HEXAGON_TLB,
                      HexagonTLBState *),
     DEFINE_PROP_UINT32("exec-start-addr", HexagonCPU, boot_addr, 0xffffffff),
@@ -465,7 +470,6 @@ static void hexagon_restore_state_to_opc(CPUState *cs,
     cpu_env(cs)->gpr[HEX_REG_PC] = data[0];
 }
 
-
 #ifndef CONFIG_USER_ONLY
 void hexagon_cpu_soft_reset(CPUHexagonState *env)
 {
@@ -590,7 +594,8 @@ static void hexagon_cpu_realize(DeviceState *dev, Error **errp)
 
     if (cpu->hmx_cfg.hmx_present) {
         if (!user_hmx) {
-            user_hmx = g_new0(HmxState, 1);
+            user_hmx = qemu_memalign(__alignof__(HmxState), sizeof(*user_hmx));
+            memset(user_hmx, 0, sizeof(*user_hmx));
         }
         cpu->hmx = user_hmx;
     }
@@ -726,6 +731,44 @@ static bool get_physical_address(CPUHexagonState *env, hwaddr *phys, int *prot,
 }
 
 /* qemu seems to only want to know about TARGET_PAGE_SIZE pages */
+/*
+ * Whether HMX may make a data access to @va: it must be in VTCM, and @end,
+ * the last address that an instruction's range register implies, must be in
+ * the same page.  A translation exception for @va comes first.
+ */
+bool hexagon_hmx_vtcm_ok(CPUHexagonState *env, uint32_t va, uint32_t end,
+                         MMUAccessType access_type, uintptr_t ra)
+{
+    HexagonCPU *hex_cpu = env_archcpu(env);
+    int mmu_idx = cpu_mmu_index(env_cpu(env), false);
+    CPUTLBEntryFull *full;
+    void *host;
+    hwaddr phys;
+    uint64_t page_size = 0;
+    int prot = 0;
+    int32_t excp = 0;
+
+    if (!hex_cpu->vtcm_size_kb) {
+        return true;
+    }
+
+    probe_access_full(env, va, 0, access_type, mmu_idx, false, &host, &full,
+                      ra);
+    phys = full->phys_addr | (va & ~TARGET_PAGE_MASK);
+    if (phys < hex_cpu->vtcm_base ||
+        phys - hex_cpu->vtcm_base >= hex_cpu->vtcm_size_kb * KiB) {
+        return false;
+    }
+
+    /* No Hexagon page is smaller than QEMU's: only now look up its size */
+    if (!((va ^ end) & TARGET_PAGE_MASK) ||
+        !get_physical_address(env, &phys, &prot, &page_size, &excp, va,
+                              access_type, mmu_idx)) {
+        return true;
+    }
+    return !((va ^ end) & ~(uint32_t)(page_size - 1));
+}
+
 static void find_qemu_subpage(vaddr *addr, hwaddr *phys, uint64_t page_size)
 {
     vaddr page_start = *addr & ~((vaddr)(page_size - 1));
@@ -760,7 +803,6 @@ static bool hexagon_cpu_translate_for_debug(CPUState *cs, vaddr addr,
 
     return false;
 }
-
 
 #define INVALID_BADVA 0xbadabada
 
@@ -820,6 +862,20 @@ static void raise_perm_exception(CPUState *cs, uint32_t VA, int slot,
 
     set_badva_regs(env, VA, slot, access_type);
     cs->exception_index = excp;
+}
+
+static G_NORETURN void raise_coproc_exception(CPUHexagonState *env,
+                                              uintptr_t ra)
+{
+    env->cause_code = HEX_CAUSE_COPROC_LDST;
+    do_raise_exception(env, HEX_EVENT_PRECISE, env->gpr[HEX_REG_PC], ra);
+}
+
+void hexagon_hmx_fault(CPUHexagonState *env, uint32_t va, int slot,
+                       uintptr_t ra)
+{
+    set_badva_regs(env, va, slot, MMU_DATA_LOAD);
+    raise_coproc_exception(env, ra);
 }
 
 static void raise_misaligned_exception(CPUState *cs, uint32_t VA, int slot,

@@ -215,10 +215,26 @@ void hex_subsys_create(HexagonCommonMachineState *hms,
     hms->pmu = pmu_create(hms);
 }
 
+/* Set the VTCM range from the machine configuration table. */
+static void hex_subsys_set_cpu_features(HexagonCommonMachineState *hms,
+                                        DeviceState *cpu)
+{
+    const union hexagon_config_table *cfg = (const void *)hms->cfgtable_data;
+
+    qdev_prop_set_uint64(cpu, "vtcm-base",
+                         (uint64_t)le32_to_cpu(cfg->vtcm_base) << 16);
+    qdev_prop_set_uint32(cpu, "vtcm-size-kb",
+                         le32_to_cpu(cfg->vtcm_size_kb));
+
+    /* -cpu and -global take precedence over the table. */
+    qdev_prop_set_globals(cpu);
+}
+
 void hex_subsys_add_cpu(HexagonCommonMachineState *hms, DeviceState *cpu)
 {
     Object *hmx;
 
+    hex_subsys_set_cpu_features(hms, cpu);
     object_property_add_child(OBJECT(hms->cluster), "cpu[*]", OBJECT(cpu));
     object_property_set_link(OBJECT(cpu), "global-regs",
                              OBJECT(hms->glob_regs), &error_fatal);

@@ -38,14 +38,32 @@ static const VMStateDescription vmstate_hmx_acc_fp = {
     },
 };
 
-static const VMStateDescription vmstate_hmx_acc_set = {
+/* The original stream contains only the primary accumulator arrays. */
+static const VMStateDescription vmstate_hmx_acc_set_v1 = {
     .name = "hexagon_hmx_acc_set",
     .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_VSTRUCT(fxp_primary, HmxAccSet, vmstate_hmx_acc_fxp,
+                        HmxAccFxp, 1),
+        VMSTATE_VSTRUCT(fp_primary, HmxAccSet, vmstate_hmx_acc_fp,
+                        HmxAccFp, 1),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_hmx_acc_set = {
+    .name = "hexagon_hmx_acc_set",
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT(fxp_primary, HmxAccSet, 0, vmstate_hmx_acc_fxp,
                        HmxAccFxp),
         VMSTATE_STRUCT(fp_primary, HmxAccSet, 0, vmstate_hmx_acc_fp,
+                       HmxAccFp),
+        VMSTATE_STRUCT(fxp_secondary, HmxAccSet, 2, vmstate_hmx_acc_fxp,
+                       HmxAccFxp),
+        VMSTATE_STRUCT(fp_secondary, HmxAccSet, 2, vmstate_hmx_acc_fp,
                        HmxAccFp),
         VMSTATE_END_OF_LIST()
     },
@@ -73,13 +91,27 @@ static const VMStateDescription vmstate_hmx_cvt_fp = {
     },
 };
 
+static bool hmx_vmstate_v1(void *opaque, int version_id)
+{
+    return version_id == 1;
+}
+
+static bool hmx_vmstate_v2(void *opaque, int version_id)
+{
+    return version_id >= 2;
+}
+
 static const VMStateDescription vmstate_hmx_regs = {
     .name = "hexagon_hmx_regs",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
-        VMSTATE_STRUCT_ARRAY(acc, HmxState, HMX_NUM_ACC_SETS, 0,
-                             vmstate_hmx_acc_set, HmxAccSet),
+        VMSTATE_STRUCT_ARRAY_TEST(acc, HmxState, HMX_NUM_ACC_SETS,
+                                  hmx_vmstate_v1, 0,
+                                  vmstate_hmx_acc_set_v1, HmxAccSet),
+        VMSTATE_STRUCT_ARRAY_TEST(acc, HmxState, HMX_NUM_ACC_SETS,
+                                  hmx_vmstate_v2, 0,
+                                  vmstate_hmx_acc_set, HmxAccSet),
         VMSTATE_STRUCT_ARRAY(cvt_fxp, HmxState, HMX_NUM_CVT_AGES, 0,
                              vmstate_hmx_cvt_fxp, HmxCvtStateFxp),
         VMSTATE_STRUCT_ARRAY(cvt_fp, HmxState, HMX_NUM_CVT_AGES, 0,
@@ -89,6 +121,7 @@ static const VMStateDescription vmstate_hmx_regs = {
         VMSTATE_UINT64_2DARRAY(bias_raw, HmxState, HMX_NUM_BIAS_SETS,
                                HMX_OUTPUT_CHANNELS),
         VMSTATE_UINT32(current_acc_set, HmxState),
+        VMSTATE_UINT32_V(current_fp_acc_set, HmxState, 2),
         VMSTATE_BUFFER(act_buffer, HmxState),
         VMSTATE_UINT32(act_rs, HmxState),
         VMSTATE_UINT32(act_type, HmxState),
@@ -122,11 +155,13 @@ static const VMStateDescription vmstate_hmx_regs = {
 
 static const VMStateDescription vmstate_hexagon_hmx_context = {
     .name = "hexagon_hmx_context",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
-        VMSTATE_STRUCT(regs, HexagonHMXContextState, 1, vmstate_hmx_regs,
-                       HmxState),
+        VMSTATE_VSTRUCT_TEST(regs, HexagonHMXContextState, hmx_vmstate_v1, 0,
+                             vmstate_hmx_regs, HmxState, 1),
+        VMSTATE_STRUCT_TEST(regs, HexagonHMXContextState, hmx_vmstate_v2, 0,
+                            vmstate_hmx_regs, HmxState),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -146,6 +181,7 @@ static const TypeInfo hexagon_hmx_context_info = {
     .name = TYPE_HEXAGON_HMX_CONTEXT,
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(HexagonHMXContextState),
+    .instance_align = __alignof__(HexagonHMXContextState),
     .class_init = hexagon_hmx_context_class_init,
 };
 

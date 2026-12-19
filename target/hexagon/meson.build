@@ -297,6 +297,7 @@ hexagon_ss.add(files(
     'op_helper.c',
     'gdbstub.c',
     'genptr.c',
+    'genptr_hmx.c',
     'reg_fields.c',
     'decode.c',
     'iclass.c',
@@ -312,6 +313,7 @@ hexagon_ss.add(files(
     'hlx_helper.c',
     'hlx_gvec_tables.c',
     'hmx_config.c',
+    'hmx_helper.c',
 ))
 
 hexagon_softmmu_ss.add(files(

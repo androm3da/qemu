@@ -235,6 +235,8 @@ static void fill_hmx(NoteCursor *c, const CPUHexagonState *env)
     put_u32(c, hmx->cvt_fxp_pending_age);
     put_u32(c, hmx->cvt_acc_clear_pending);
     put_u32(c, hmx->cvt_acc_clear_set);
+    /* Fields added since the note was first defined go here, at the end. */
+    put_u32(c, hmx->current_fp_acc_set);
 }
 
 #ifndef CONFIG_USER_ONLY

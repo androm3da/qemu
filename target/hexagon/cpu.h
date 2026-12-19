@@ -301,6 +301,9 @@ struct ArchCPU {
     HexL2VicInterface *l2vic;
     HexagonHLXState *hlx;
     HexagonPMUState *pmu;
+    /* HMX accesses must be in VTCM.  A size of zero turns the check off. */
+    uint64_t vtcm_base;
+    uint32_t vtcm_size_kb;
 #endif
     HmxState *hmx;
     HmxConfig hmx_cfg;

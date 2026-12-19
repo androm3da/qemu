@@ -484,7 +484,6 @@ static bool pkt_ends_tb(Packet *pkt)
     return false;
 }
 
-
 /*
  * True when the PC has to be preloaded with the address of the next packet
  * before the packet runs: either a conditional change-of-flow leaves it
@@ -976,16 +975,6 @@ static void gen_start_packet(DisasContext *ctx)
     }
 #endif
 
-    if (ctx->pkt.pkt_has_hmx) {
-        for (i = 0; i < ctx->pkt.num_insns; i++) {
-            if (GET_ATTRIB(ctx->pkt.insn[i].opcode, A_HMX) &&
-                ctx->pkt.insn[i].opcode != M8_mxclracc) {
-                qemu_log_mask(LOG_UNIMP, "'%s' is not implemented\n",
-                              opcode_names[ctx->pkt.insn[i].opcode]);
-            }
-        }
-    }
-
 #ifndef CONFIG_USER_ONLY
     /* HMX needs SSR:XE2 */
     if (ctx->pkt.pkt_has_hmx && !ctx->hmx_coproc_enabled &&
@@ -1105,7 +1094,6 @@ static void gen_greg_writes(DisasContext *ctx)
         tcg_gen_mov_tl(hex_greg[reg_num], ctx->greg_new_value[reg_num]);
     }
 }
-
 
 static void gen_sreg_writes(DisasContext *ctx)
 {
@@ -1361,17 +1349,6 @@ static void gen_commit_hlx(DisasContext *ctx)
     }
 }
 
-static void gen_commit_hmx(DisasContext *ctx)
-{
-    int i;
-
-    for (i = 0; i < ctx->pkt.num_insns; i++) {
-        if (ctx->pkt.insn[i].opcode == M8_mxclracc) {
-            gen_helper_mxclracc(tcg_env);
-        }
-    }
-}
-
 #ifndef CONFIG_USER_ONLY
 /*
  * Add the events accumulated in ctx->pmu_pend to the vCPU's tallies. The
@@ -1611,9 +1588,6 @@ static void gen_commit_packet(DisasContext *ctx)
     if (ctx->pkt.pkt_has_hlx) {
         gen_commit_hlx(ctx);
     }
-    if (ctx->pkt.pkt_has_hmx) {
-        gen_commit_hmx(ctx);
-    }
 #ifndef CONFIG_USER_ONLY
     update_pmu_counters(ctx);
 #endif
@@ -1648,6 +1622,17 @@ static void decode_and_translate_packet(CPUHexagonState *env, DisasContext *ctx)
     words_read = decode_packet(ctx, nwords, words, &ctx->pkt, false);
     if (words_read > 0) {
         ctx->pkt.pc = ctx->base.pc_next;
+
+        /*
+         * HMX state is shared by CPUs. Execute the entire packet in
+         * TCG's exclusive context so a fault cannot leave a lock held.
+         */
+        if (ctx->pkt.pkt_has_hmx && (tb_cflags(ctx->base.tb) & CF_PARALLEL)) {
+            gen_helper_exit_atomic(tcg_env);
+            ctx->base.is_jmp = DISAS_NORETURN;
+            ctx->base.pc_next += ctx->pkt.encod_pkt_size_in_bytes;
+            return;
+        }
 
         clear_pkt_ctx(ctx);
         analyze_packet(ctx);
