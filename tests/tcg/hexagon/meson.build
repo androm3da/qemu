@@ -95,9 +95,23 @@ tests += {
     'cflags': [cflags, '-mhvx', '-Wno-gnu-folding-constant',
                files('hvx_histogram_row.S')]
   },
+  # Run again on v79 and v81 below: FP16 is converted differently on v81.
+  'hmx_cvt_store.c': {'cflags': [cflags, '-mv73'],
+                      'qemu_args': ['-cpu', 'v73']},
+  # Run again for v81 below: the channel start is rounded differently.
+  'hmx_fp_channels.c': {'cflags': [cflags, '-mv73'],
+                        'qemu_args': ['-cpu', 'v73']},
+  # Run again for v81 below: v73 sums the products differently.
+  'hmx_fp_reduce.c': {'cflags': [cflags, '-mv73'],
+                      'qemu_args': ['-cpu', 'v73']},
   'hmx_fxp.c': {'cflags': [cflags, '-mv81']},
   # Also run for v75, v81 and v85 below.
   'hmx_subcol.c': {'cflags': [cflags, '-mv73'],
+                   'qemu_args': ['-cpu', 'v73']},
+  'hmx_fault.c': {'cflags': [cflags, '-mv81']},
+  'hmx_thread.c': {'cflags': [cflags, '-mv81']},
+  # Run again for v81 below: the FP multiply differs.
+  'hmx_limits.c': {'cflags': [cflags, '-mv73'],
                    'qemu_args': ['-cpu', 'v73']},
   'hmx_fxp_v68.c': {'cflags': [cflags, '-mv68'],
                     'qemu_args': ['-cpu', 'v68']},
@@ -185,6 +199,18 @@ tests += [
     },
   },
   {
+    'hmx_cvt_store.c': {
+      'qemu_args': ['-cpu', 'v79'],
+      'test_name': 'hmx_cvt_store-v79',
+    },
+  },
+  {
+    'hmx_cvt_store.c': {
+      'qemu_args': ['-cpu', 'v81'],
+      'test_name': 'hmx_cvt_store-v81',
+    },
+  },
+  {
     'hmx_subcol.c': {
       'cflags': [cflags, '-mv75'],
       'qemu_args': ['-cpu', 'v75'],
@@ -203,6 +229,98 @@ tests += [
       'cflags': [cflags, '-mv81', '-DHMX_ARCH=85'],
       'qemu_args': ['-cpu', 'v85'],
       'exe_name': 'hmx_subcol-v85',
+    },
+  },
+  {
+    'hmx_limits.c': {
+      'cflags': [cflags, '-mv81'],
+      'qemu_args': ['-cpu', 'v81'],
+      'exe_name': 'hmx_limits-v81',
+    },
+  },
+  {
+    'hmx_core_variants.c': {
+      'cflags': [cflags, '-mv81', '-DEXPECT_MATMUL=0x565bc5cf',
+                 '-DEXPECT_BIAS=0xe8664f40'],
+      'qemu_args': ['-cpu', 'v81'],
+      'exe_name': 'hmx_core_variants-v81',
+    },
+  },
+  {
+    'hmx_core_variants.c': {
+      'cflags': [cflags, '-mv81', '-DEXPECT_MATMUL=0x565bc5cf',
+                 '-DEXPECT_BIAS=0x2d0e4a00'],
+      'qemu_args': ['-cpu', 'v81,hmx-bf16=off'],
+      'exe_name': 'hmx_core_variants-v81-no-bf16',
+    },
+  },
+  {
+    'hmx_core_variants.c': {
+      'cflags': [cflags, '-mv81', '-DEXPECT_MATMUL=0x2661cde5',
+                 '-DEXPECT_BIAS=0xe8664f40'],
+      'qemu_args': ['-cpu', 'v81,hmx-fp-rate=4,hmx-fp-acc-int=7'],
+      'exe_name': 'hmx_core_variants-v81-rate4',
+    },
+  },
+  {
+    'hmx_core_variants.c': {
+      'cflags': [cflags, '-mv75', '-DEXPECT_MATMUL=0x982073d1',
+                 '-DEXPECT_BIAS=0x2d0e4a00'],
+      'qemu_args': ['-cpu', 'v75,hmx-fp-rate=2'],
+      'exe_name': 'hmx_core_variants-v75-rate2',
+    },
+  },
+  {
+    'hmx_core_variants.c': {
+      'cflags': [cflags, '-mv73', '-DEXPECT_MATMUL=0x2661cde5',
+                 '-DEXPECT_BIAS=0xe8664f40'],
+      'qemu_args': ['-cpu', 'v73,hmx-bf16=on'],
+      'exe_name': 'hmx_core_variants-v73-bf16',
+    },
+  },
+  {
+    'hmx_core_variants.c': {
+      'cflags': [cflags, '-mv79', '-DEXPECT_MATMUL=0x6894d7ef',
+                 '-DEXPECT_BIAS=0x2d0e4a00'],
+      'qemu_args': ['-cpu', 'v79,hmx-fp-rate=2,hmx-fp-acc-int=6'],
+      'exe_name': 'hmx_core_variants-v79-rate2-int6',
+    },
+  },
+  {
+    'hmx_core_variants.c': {
+      'cflags': [cflags, '-mv73', '-DEXPECT_MATMUL=0x49630d59',
+                 '-DEXPECT_BIAS=0x2d0e4a00'],
+      'qemu_args': ['-cpu', 'v73,hmx-fp-rate=1,hmx-fp-acc-int=5'],
+      'exe_name': 'hmx_core_variants-v73-rate1-int5',
+    },
+  },
+  {
+    'hmx_core_variants.c': {
+      'cflags': [cflags, '-mv73', '-DEXPECT_MATMUL=0x6894d7ef',
+                 '-DEXPECT_BIAS=0x2d0e4a00'],
+      'qemu_args': ['-cpu', 'v73,hmx-fp-rate=2,hmx-fp-acc-int=6'],
+      'exe_name': 'hmx_core_variants-v73-rate2-int6',
+    },
+  },
+  {
+    'hmx_core_variants.c': {
+      'cflags': [cflags, '-mv81', '-DEXPECT_MATMUL=0xdacb88f5', '-DEXPECT_BIAS=0xe8664f40'],
+      'qemu_args': ['-cpu', 'v81,hmx-fp-acc-norm=1'],
+      'exe_name': 'hmx_core_variants-v81-norm1',
+    },
+  },
+  {
+    'hmx_core_variants.c': {
+      'cflags': [cflags, '-mv81', '-DEXPECT_MATMUL=0x6894d7ef', '-DEXPECT_BIAS=0xe8664f40'],
+      'qemu_args': ['-cpu', 'v81,hmx-fp-rate=2,hmx-fp-acc-int=6'],
+      'exe_name': 'hmx_core_variants-v81-rate2-int6',
+    },
+  },
+  {
+    'hmx_core_variants.c': {
+      'cflags': [cflags, '-mv81', '-DEXPECT_MATMUL=0x49630d59', '-DEXPECT_BIAS=0xe8664f40'],
+      'qemu_args': ['-cpu', 'v81,hmx-fp-rate=1,hmx-fp-acc-int=5'],
+      'exe_name': 'hmx_core_variants-v81-rate1-int5',
     },
   },
   {
@@ -238,6 +356,62 @@ tests += [
       'cflags': [cflags, '-mv81', '-DEXPECT=0x2ab26e42'],
       'qemu_args': ['-cpu', 'v85,hmx-bth=on'],
       'exe_name': 'hmx_bth-v85-bth',
+    },
+  },
+  {
+    'hmx_fp_fill.c': {
+      'cflags': [cflags, '-mv81', '-DEXPECT=0x147abc00'],
+      'qemu_args': ['-cpu', 'v81'],
+      'exe_name': 'hmx_fp_fill-v81',
+    },
+  },
+  {
+    'hmx_fp_fill.c': {
+      'cflags': [cflags, '-mv81', '-DEXPECT=0xbb56e620'],
+      'qemu_args': ['-cpu', 'v81,hmx-fp-rate=4,hmx-fp-acc-int=7'],
+      'exe_name': 'hmx_fp_fill-v81-rate4',
+    },
+  },
+  {
+    'hmx_fp_fill.c': {
+      'cflags': [cflags, '-mv75', '-DEXPECT=0x147abc00'],
+      'qemu_args': ['-cpu', 'v75'],
+      'exe_name': 'hmx_fp_fill-v75',
+    },
+  },
+  {
+    'hmx_fp_fill.c': {
+      'cflags': [cflags, '-mv75', '-DEXPECT=0xbb56e620'],
+      'qemu_args': ['-cpu', 'v75,hmx-fp-rate=2'],
+      'exe_name': 'hmx_fp_fill-v75-rate2',
+    },
+  },
+  {
+    'hmx_wei_cancel.c': {
+      'cflags': [cflags, '-mv81'],
+      'qemu_args': ['-cpu', 'v81'],
+      'exe_name': 'hmx_wei_cancel-v81',
+    },
+  },
+  {
+    'hmx_wei_cancel.c': {
+      'cflags': [cflags, '-mv73'],
+      'qemu_args': ['-cpu', 'v73'],
+      'exe_name': 'hmx_wei_cancel-v73',
+    },
+  },
+  {
+    'hmx_fp_channels.c': {
+      'cflags': [cflags, '-mv81'],
+      'qemu_args': ['-cpu', 'v81'],
+      'exe_name': 'hmx_fp_channels-v81',
+    },
+  },
+  {
+    'hmx_fp_reduce.c': {
+      'cflags': [cflags, '-mv81'],
+      'qemu_args': ['-cpu', 'v81'],
+      'exe_name': 'hmx_fp_reduce-v81',
     },
   },
   {

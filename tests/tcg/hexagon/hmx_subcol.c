@@ -1,7 +1,8 @@
 /*
  * HMX fixed-point sub-columns and related corner cases: weight.n:2x, the
  * :sc0 and :sc1 converts, mxshl overflow, sub-byte weights over part of the
- * input channels and the extra scale bits of the v85 .uh:2x1 convert.
+ * input channels, the extra scale bits of the v85 .uh:2x1 convert and FP
+ * convert feedback around a fixed-point convert.
  *
  * Each case is reduced to a checksum of the stored tile.  The expected values
  * are those of hexagon-sim; building with -DGENERATE prints them.  The cross
@@ -49,6 +50,7 @@ static uint32_t rnd(void)
     }
 
 OP(clracc, 0xa6e0c011)          /* mxclracc */
+OP(clracc_hf, 0xa6e0c013)       /* mxclracc.hf */
 OP(swapacc, 0xa6e0c014)         /* mxswapacc */
 #if HMX_ARCH <= 75
 OP(accshl, 0xa6e0c017)          /* acc = mxshl(acc,#16) */
@@ -80,6 +82,9 @@ static void bias_load(void)
 MATMUL(matmul_b, 0x920041ec, 0x9202e3e0)
 MATMUL(matmul_n, 0x920041ec, 0x9202e3e1)
 MATMUL(matmul_n2x, 0x920041ec, 0x9202e346)
+/* { activation.hf = mxmem(r0,r1); weight.hf = mxmem(r2,r3) } */
+MATMUL(matmul_hf, 0x920041e4, 0x9202e3ef)
+
 /* cvt.TYPE = acc(r4) */
 #define CVT(NAME, WORD)                                                 \
     __attribute__((unused))                                             \
@@ -98,6 +103,7 @@ CVT(cvt_uh, 0xa6e4d810)
 CVT(cvt_uh_sc0, 0xa6e4de10)
 CVT(cvt_uh_sc1, 0xa6e4df10)
 #endif
+CVT(cvt_hf, 0xa6e4da10)
 
 #define STORE(NAME, WORD)                                               \
     __attribute__((unused))                                             \
@@ -132,6 +138,28 @@ static void setup(uint32_t scale_extra)
     memset(out, 0x11, sizeof(out));
     bias_load();
     clracc();
+}
+
+/* FP16 data with moderate exponents, and a scale of 1.0 */
+__attribute__((unused))
+static void setup_hf(void)
+{
+    uint16_t *a = (uint16_t *)act;
+    uint16_t *w = (uint16_t *)wei;
+
+    lcg = 54321;
+    for (int i = 0; i < TILE / 2; i++) {
+        a[i] = 0x3400 | (rnd() & 0x8bff);
+        w[i] = 0x3400 | (rnd() & 0x8bff);
+    }
+    for (int c = 0; c < CHANNELS; c++) {
+        bias[c] = 0x3c00;
+        bias[c + CHANNELS] = 0;
+    }
+    memset(out, 0x11, sizeof(out));
+    bias_load();
+    clracc();
+    clracc_hf();
 }
 
 static uint32_t checksum(void)
@@ -271,17 +299,61 @@ static void test_accshl_sets(void)
 }
 #endif
 
+#if HMX_ARCH != 81
+/* An FP convert with feedback from the FP convert before a fixed-point one */
+static void test_feedback(void)
+{
+    /* Rs[3:2]: none, output bias, scale */
+    for (uint32_t fb = 0; fb <= 8; fb += 4) {
+        setup_hf();
+        matmul_hf(31);
+        cvt_hf(1);
+        store_cvt();
+        matmul_b(31);
+        cvt_ub(1);
+        store_cvt();
+        cvt_hf(fb);
+        store_cvt();
+        record();
+    }
+}
+/*
+ * The fixed-point and FP accumulators are selected separately: mxswapacc and
+ * a fixed-point store leave the FP accumulator alone.
+ */
+static void test_fp_accumulator(void)
+{
+    setup_hf();
+    matmul_hf(31);
+    swapacc();
+    cvt_hf(0);
+    store_cvt();
+    record();
+
+    setup_hf();
+    matmul_hf(31);
+    cvt_hf(1);
+    store_sat();
+    matmul_hf(31);
+    cvt_hf(0);
+    store_cvt();
+    record();
+}
+#endif
+
 static const uint32_t expect[] = {
 #if HMX_ARCH == 73
     0xa1d35910, 0x60007407, 0xac955362, 0x75178d20, 0x53c65134,
     0x7ec03005, 0x64e22acc, 0x60007407, 0x39a18d50, 0x7e1cbdc5,
     0x0b1205c5, 0x0b1205c5, 0x836fd44d, 0xcda1140f, 0xc1e15057,
-    0xd2063dc5, 0xd3f105c5, 0xd1c05c2f, 0x58636097,
+    0xd2063dc5, 0xd3f105c5, 0xd1c05c2f, 0x58636097, 0x4f926050,
+    0xc1f765d7, 0xc14835af, 0x4f926050, 0xa76cb254,
 #elif HMX_ARCH == 75
     0xa1d35910, 0x60007407, 0xac955362, 0x75178d20, 0x53c65134,
     0x7ec03005, 0x64e22acc, 0x60007407, 0x39a18d50, 0x7e1cbdc5,
     0x0b1205c5, 0x0b1205c5, 0x75178d20, 0xcda1140f, 0xc1e15057,
-    0xd2063dc5, 0xd3f105c5, 0xd1c05c2f, 0x58636097,
+    0xd2063dc5, 0xd3f105c5, 0xd1c05c2f, 0x58636097, 0x4f926050,
+    0x4f926050, 0x7b8a2f18, 0x4f926050, 0xa76cb254,
 #elif HMX_ARCH == 81
     0xa1d35910, 0x60007407, 0xac955362, 0x75178d20, 0x53c65134,
     0x7ec03005, 0x64e22acc, 0x60007407, 0x39a18d50, 0x7e1cbdc5,
@@ -291,7 +363,8 @@ static const uint32_t expect[] = {
     0x75178d20, 0x208205c5, 0x65da83b2, 0x208205c5, 0x837551fd,
     0x64e22acc, 0x60007407, 0x39a18d50, 0x81058290, 0x9000c83e,
     0x7e1cbdc5, 0x0b1205c5, 0x0b1205c5, 0x75178d20, 0x1be830bf,
-    0x7c93ea14,
+    0x7c93ea14, 0x4f926050, 0x4f926050, 0x7b8a2f18, 0x4f926050,
+    0xa76cb254,
 #endif
 };
 
@@ -304,6 +377,10 @@ int main(void)
 #if HMX_ARCH <= 75
     test_accshl();
     test_accshl_sets();
+#endif
+#if HMX_ARCH != 81
+    test_feedback();
+    test_fp_accumulator();
 #endif
 
 #ifdef GENERATE
