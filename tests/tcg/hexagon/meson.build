@@ -95,6 +95,12 @@ tests += {
     'cflags': [cflags, '-mhvx', '-Wno-gnu-folding-constant',
                files('hvx_histogram_row.S')]
   },
+  'hmx_fxp.c': {'cflags': [cflags, '-mv81']},
+  # Also run for v75, v81 and v85 below.
+  'hmx_subcol.c': {'cflags': [cflags, '-mv73'],
+                   'qemu_args': ['-cpu', 'v73']},
+  'hmx_fxp_v68.c': {'cflags': [cflags, '-mv68'],
+                    'qemu_args': ['-cpu', 'v68']},
   'invalid-encoding.c': {'cflags': cflags, 'qemu_args': ['-cpu', 'v85']},
   'invalid-slots.c': {'cflags': cflags},
   'icinva.c': {'cflags': cflags},
@@ -170,6 +176,70 @@ tests += {
 }
 
 tests += [
+  {
+    # .uh:2x2 needs v69.
+    'hmx_fxp_v68.c': {
+      'cflags': [cflags, '-mv69'],
+      'qemu_args': ['-cpu', 'v69'],
+      'exe_name': 'hmx_fxp_v68-v69',
+    },
+  },
+  {
+    'hmx_subcol.c': {
+      'cflags': [cflags, '-mv75'],
+      'qemu_args': ['-cpu', 'v75'],
+      'exe_name': 'hmx_subcol-v75',
+    },
+  },
+  {
+    'hmx_subcol.c': {
+      'cflags': [cflags, '-mv81'],
+      'qemu_args': ['-cpu', 'v81'],
+      'exe_name': 'hmx_subcol-v81',
+    },
+  },
+  {
+    'hmx_subcol.c': {
+      'cflags': [cflags, '-mv81', '-DHMX_ARCH=85'],
+      'qemu_args': ['-cpu', 'v85'],
+      'exe_name': 'hmx_subcol-v85',
+    },
+  },
+  {
+    'hmx_bth.c': {
+      'cflags': [cflags, '-mv73', '-DEXPECT=0x2ab26e42'],
+      'qemu_args': ['-cpu', 'v73'],
+      'exe_name': 'hmx_bth-v73',
+    },
+  },
+  {
+    'hmx_bth.c': {
+      'cflags': [cflags, '-mv81', '-DEXPECT=0x2ab26e42'],
+      'qemu_args': ['-cpu', 'v81'],
+      'exe_name': 'hmx_bth-v81',
+    },
+  },
+  {
+    'hmx_bth.c': {
+      'cflags': [cflags, '-mv81', '-DEXPECT=0x0'],
+      'qemu_args': ['-cpu', 'v81,hmx-bth=off'],
+      'exe_name': 'hmx_bth-v81-no-bth',
+    },
+  },
+  {
+    'hmx_bth.c': {
+      'cflags': [cflags, '-mv81', '-DEXPECT=0x0'],
+      'qemu_args': ['-cpu', 'v85'],
+      'exe_name': 'hmx_bth-v85',
+    },
+  },
+  {
+    'hmx_bth.c': {
+      'cflags': [cflags, '-mv81', '-DEXPECT=0x2ab26e42'],
+      'qemu_args': ['-cpu', 'v85,hmx-bth=on'],
+      'exe_name': 'hmx_bth-v85-bth',
+    },
+  },
   {
     'qfloat_ext.c': {
       'qemu_args': ['-cpu', 'v81'],
