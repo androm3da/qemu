@@ -27,6 +27,7 @@ typedef struct HexagonCPUConfig {
     uint32_t lldb_stack_adjust;
     bool short_circuit;
     bool ieee_fp_extension;
+    bool hmx_fp;
     OnOffAuto hmx_bf16;
     uint32_t hmx_fp_rate;
     uint32_t hmx_fp_acc_norm;

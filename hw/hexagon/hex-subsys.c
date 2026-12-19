@@ -217,8 +217,13 @@ void hex_subsys_create(HexagonCommonMachineState *hms,
 }
 
 /*
- * Set the CPU's VTCM range and HMX arithmetic parameters from the
- * machine configuration table.  Only use a rate supported by the CPU.
+ * Tell the CPU about VTCM, and set its optional HMX features from the
+ * configuration table, which is where software looks for them.  Only v81 and
+ * later describe the features in a way that has been checked against the
+ * hardware: the FP16 rate says whether there is floating point, and bit 0 of
+ * the accumulator exponent field whether there is BF16.  The CPU version may
+ * be newer than the machine's table ("-cpu v81" on "virt"): the FP16 rate is
+ * only taken from a table that holds one the CPU can have.
  */
 static void hex_subsys_set_cpu_features(HexagonCommonMachineState *hms,
                                         DeviceState *cpu)
@@ -234,6 +239,8 @@ static void hex_subsys_set_cpu_features(HexagonCommonMachineState *hms,
     if (mcc->hex_def->hex_version >= HEX_VER_V81) {
         uint32_t fp_rate = le32_to_cpu(cfg->coproc2_reg1) & 0xff;
 
+        qdev_prop_set_bit(cpu, "hmx-fp",
+                          le32_to_cpu(cfg->coproc2_reg1) != 0);
         if (is_power_of_2(fp_rate) && fp_rate <= 8) {
             qdev_prop_set_uint32(cpu, "hmx-fp-rate", fp_rate);
         }

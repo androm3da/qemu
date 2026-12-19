@@ -27,6 +27,7 @@
 #define HMX_BIAS_HIGH_WORD_OFFSET 128
 #define HMX_FXP_WEIGHTS_PER_WORD 4
 #define HMX_MATMUL_RS_BF16_BIT   6
+#define HMX_CVT_RS_BF16_BIT      7
 #define HMX_BF16_MIN_ACC_EXP     8
 #define HMX_BF16_BINARY32_SHIFT  16
 #define HMX_BF16_RNE_BIAS        UINT32_C(0x7fff)
@@ -84,7 +85,19 @@ typedef struct HmxCvtStateFxp {
     uint16_t data[HMX_SPATIAL_DIM_FXP][HMX_OUTPUT_CHANNELS];
 } HmxCvtStateFxp;
 
-/* FP convert slot: one FP16 value, or an FP8 byte per spatial half */
+/*
+ * FP convert state, as recorded in the core dump notes.  The stores read
+ * the converted data from the HmxCvtStateFxp pipeline.
+ *
+ * Each 16-bit slot's meaning depends on the convert mode that last wrote it:
+ *
+ *   FP16/HF convert:  data[s][o] holds one full 16-bit FP16 value.
+ *
+ *   FP8 convert:      data[s][o] packs two FP8 results for FP spatial
+ *                     position s: bits [7:0] were written by a convert with
+ *                     fp8_odd_sel (Rs[11]) clear, bits [15:8] by one with it
+ *                     set.
+ */
 typedef struct HmxCvtStateFp {
     uint16_t data[HMX_SPATIAL_DIM_FP][HMX_OUTPUT_CHANNELS];
 } HmxCvtStateFp;
@@ -113,6 +126,12 @@ typedef struct HmxState {
 
     /* Working buffer for current convert (feedback source) */
     HmxCvtStateFxp cvt_future_fxp;
+    /*
+     * From v75, the FP converts keep their own copy of it, which fixed-point
+     * converts leave alone: feedback, and the half of an F8 result that a
+     * convert does not write, come from the previous FP convert.
+     */
+    HmxCvtStateFxp cvt_future_fp;
 
     /* Bias registers: raw 64-bit values as loaded from memory */
     uint64_t bias_raw[HMX_NUM_BIAS_SETS][HMX_OUTPUT_CHANNELS];
@@ -333,6 +352,7 @@ static inline int hmx_compute_indices(int start, int stop, int inc,
 #define HMX_CVT_FMT_UB_DM  1
 #define HMX_CVT_FMT_UH     2
 #define HMX_CVT_FMT_UH2X2  3
+#define HMX_CVT_FMT_HF     4
 
 /* Convert flags (bits 9:8 of cvt_transfer params) */
 #define HMX_CVT_RELU_BIT   8
@@ -353,6 +373,7 @@ static inline int hmx_compute_indices(int start, int stop, int inc,
 #define HMX_CVT_RS_UB_SC1  2
 #define HMX_CVT_RS_UH_2X1  3
 #define HMX_CVT_RS_UH_2X2  4
+#define HMX_CVT_RS_HF      5
 #define HMX_CVT_RS_UH_2X1_SC0 8
 #define HMX_CVT_RS_UH_2X1_SC1 9
 
@@ -360,6 +381,10 @@ static inline int hmx_compute_indices(int start, int stop, int inc,
 #define HMX_SUBCOL_BOTH 0
 #define HMX_SUBCOL_LOW  1
 #define HMX_SUBCOL_HIGH 2
+
+/* Relaxed-precision FP convert feedback destination (cvt Rs[3:2]) */
+#define HEXAGON_XFP_FB_OUTBIAS 1
+#define HEXAGON_XFP_FB_SCALE   2
 
 /* Macros to pack/unpack helper parameters */
 #define HMX_PACK_WEI(type, mod)   ((type) | ((mod) << 8))

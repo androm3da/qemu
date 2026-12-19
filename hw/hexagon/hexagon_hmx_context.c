@@ -136,6 +136,8 @@ static const VMStateDescription vmstate_hmx_regs = {
                              vmstate_hmx_cvt_fp, HmxCvtStateFp),
         VMSTATE_STRUCT(cvt_future_fxp, HmxState, 0, vmstate_hmx_cvt_fxp,
                        HmxCvtStateFxp),
+        VMSTATE_STRUCT(cvt_future_fp, HmxState, 3, vmstate_hmx_cvt_fxp,
+                       HmxCvtStateFxp),
         VMSTATE_UINT64_2DARRAY(bias_raw, HmxState, HMX_NUM_BIAS_SETS,
                                HMX_OUTPUT_CHANNELS),
         VMSTATE_UINT32(current_acc_set, HmxState),

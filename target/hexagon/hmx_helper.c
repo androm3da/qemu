@@ -1772,6 +1772,11 @@ static uint32_t hmx_u16x16_cvt(int64_t acc_hh, int64_t acc_hl,
     return hmx_sat_to_max(acc_final, element_size, sat);
 }
 
+static void hmx_fp_convert_hf(CPUHexagonState *env, HmxState *hmx,
+                              int relu, int bias_sel, int maxnorm,
+                              int is_bf16_out, int fb_dst, int fb_limit,
+                              int fp_rnd);
+
 /*
  * The accumulator value a convert reads: the whole of it, or for :sc0 and
  * :sc1 one sub-column, times 16.
@@ -1909,6 +1914,10 @@ static inline int hmx_2x2_channel(int o)
  * spatial+channel blocks via hmx_u16x16_cvt(), with scale/output-bias
  * concatenated from two adjacent bias registers rather than UH's
  * single one.
+ *
+ * M8_mxcvt{l,r}_sat[_pos]_hf[_r] convert the FP accumulator instead,
+ * as cvt.hf does with Rs naming bias set 0, no maxnorm and no feedback;
+ * :pos is the ReLU.
  */
 void HELPER(hmx_cvt_transfer)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
                               uint32_t params)
@@ -1922,7 +1931,8 @@ void HELPER(hmx_cvt_transfer)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
     uintptr_t ra = GETPC();
 
     g_assert(fmt == HMX_CVT_FMT_UB_SM || fmt == HMX_CVT_FMT_UB_DM ||
-             fmt == HMX_CVT_FMT_UH || fmt == HMX_CVT_FMT_UH2X2);
+             fmt == HMX_CVT_FMT_UH || fmt == HMX_CVT_FMT_UH2X2 ||
+             fmt == HMX_CVT_FMT_HF);
 
     hmx_check_vtcm(env, rs, hmx_range_end(rs, rt, HMX_ACT_CROUTON_SIZE),
                    MMU_DATA_STORE, 0, ra);
@@ -1945,6 +1955,11 @@ void HELPER(hmx_cvt_transfer)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
     uint32_t tile_y_mask = rt & spatial_mask;
     uint32_t x_offset = rs & tile_x_mask;
     uint32_t y_offset = rs & tile_y_mask;
+    if (fmt == HMX_CVT_FMT_HF) {
+        /* An FP16 element is not split: bit 0 of the offset is ignored. */
+        x_offset &= ~1u;
+        y_offset &= ~1u;
+    }
 
     /* Age pipeline: shift ages 2 <- 1, 1 <- 0 */
     hmx->cvt_fxp[2] = hmx->cvt_fxp[1];
@@ -1965,7 +1980,13 @@ void HELPER(hmx_cvt_transfer)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
         bias_out[o]   = hmx_bias_output_bias_unsigned(raw);
     }
 
-    if (fmt == HMX_CVT_FMT_UH) {
+    if (fmt == HMX_CVT_FMT_HF) {
+        hmx_fp_convert_hf(env, hmx, relu, bias_set, /* maxnorm */ 0,
+                          /* is_bf16_out */ 0, /* fb_dst */ 0,
+                          /* fb_limit */ 0, /* fp_rnd */ 0);
+        /* One byte per cell, like UB: the store below serves both. */
+        *cvt = hmx->cvt_future_fxp;
+    } else if (fmt == HMX_CVT_FMT_UH) {
         /*
          * UH 2x1: combine adjacent spatial pairs. Uses rnd_bit
          * (BIAS[22]) instead of the full output bias.
@@ -2143,11 +2164,431 @@ void HELPER(hmx_cvt_transfer)(CPUHexagonState *env, uint32_t rs, uint32_t rt,
 
     /* Clear accumulator and flip acc set, unless retaining. */
     if (!retain) {
-        for (int s = s_start; s < s_end; s++) {
-            memset(&acc->data[s], 0, sizeof(acc->data[s]));
-            memset(&acc->high[s], 0, sizeof(acc->high[s]));
+        if (fmt == HMX_CVT_FMT_HF) {
+            hmx->cvt_acc_clear_pending = HMX_ACC_CLEAR_FP;
+            hmx->cvt_acc_clear_set = hmx->current_fp_acc_set;
+            hmx_flush_acc_clear(env, hmx);
+        } else {
+            for (int s = s_start; s < s_end; s++) {
+                memset(&acc->data[s], 0, sizeof(acc->data[s]));
+                memset(&acc->high[s], 0, sizeof(acc->high[s]));
+            }
+            hmx->current_acc_set ^= 1;
         }
-        hmx->current_acc_set ^= 1;
+    }
+}
+
+/*
+ * Fix up an FP16 result whose exponent field is all-ones (Inf or NaN)
+ * per the USR overflow/NaN-propagation mode bits.
+ */
+static uint16_t hmx_fp16_fixup(uint16_t fp16, int inf_prop,
+                                int nan_prop, int maxnorm)
+{
+    uint16_t sign = fp16 & 0x8000;
+    int is_nan = ((fp16 & 0x7C00) == 0x7C00) && (fp16 & 0x03FF);
+
+    if ((fp16 & 0x7C00) != 0x7C00) {
+        return fp16;            /* Finite: no fixup */
+    }
+
+    if (is_nan) {
+        if (!inf_prop) {
+            return 0xFBFF;      /* Mode 0: -max_finite */
+        }
+        if (!maxnorm) {
+            return 0xFFFF;      /* Mode 1: canonical NaN */
+        }
+        if (nan_prop) {
+            return 0xFBFF;      /* Mode 3: -max_finite */
+        }
+        return 0xF7FF;          /* Mode 2: -max(emax-1) */
+    }
+
+    /* Inf (or overflow that became Inf) */
+    if (!inf_prop) {
+        return sign | 0x7BFF;   /* Mode 0: +/-max_finite */
+    }
+    if (!maxnorm) {
+        return fp16;            /* Mode 1: +/-Inf */
+    }
+    return sign | 0x77FF;       /* Mode 2/3: +/-max(emax-1) */
+}
+
+/*
+ * Fix up a BF16 result whose exponent field is all-ones (Inf or NaN)
+ * per the USR overflow/NaN-propagation mode bits -- same structure as
+ * hmx_fp16_fixup(), BF16 encoding widths.
+ */
+static uint16_t hmx_bf16_fixup(uint16_t bf16, int inf_prop,
+                                int nan_prop, int maxnorm)
+{
+    uint16_t sign = bf16 & HMX_BF16_SIGN_MASK;
+    int is_nan = ((bf16 & HMX_BF16_EXP_MASK) == HMX_BF16_EXP_MASK) &&
+        (bf16 & HMX_BF16_FRAC_MASK);
+
+    if ((bf16 & HMX_BF16_EXP_MASK) != HMX_BF16_EXP_MASK) {
+        return bf16;            /* Finite: no fixup */
+    }
+
+    if (is_nan) {
+        if (!inf_prop) {
+            return HMX_BF16_NEG_MAX_FINITE;
+        }
+        if (!maxnorm) {
+            return HMX_BF16_CANONICAL_NAN;
+        }
+        if (nan_prop) {
+            return HMX_BF16_NEG_MAX_FINITE;
+        }
+        return HMX_BF16_NEG_MAX_EMAX_MINUS_1;
+    }
+
+    /* Inf (or overflow that became Inf) */
+    if (!inf_prop) {
+        return sign | HMX_BF16_MAX_FINITE;
+    }
+    if (!maxnorm) {
+        return bf16;            /* Mode 1: +/-Inf */
+    }
+    return sign | HMX_BF16_MAX_EMAX_MINUS_1;
+}
+
+/*
+ * Split a 20-bit FP convert result (fp16 << 4) into the same lo/hi
+ * cvt_future_fxp cells the FXP UH 2x1 convert uses (hmx_cvt_out_lo()/
+ * hmx_cvt_out_hi()): byte at fp_s*2 = FP16 low byte, byte at
+ * fp_s*2+1 = FP16 high byte. This lets the existing, unmodified
+ * gen_hmx_cvt_store() serve as the FP convert's store path too --
+ * see hmx_fp_convert_fixed() below.
+ */
+static inline void hmx_fp_split_to_fxp(HmxCvtStateFxp *buf, int fp_s, int o,
+                                       uint32_t result20)
+{
+    buf->data[fp_s * 2][o] = hmx_cvt_out_lo(result20);
+    buf->data[fp_s * 2 + 1][o] = hmx_cvt_out_hi(result20);
+}
+
+/*
+ * Recombine the split lo/hi cvt_future_fxp halves a prior convert pass
+ * wrote (hmx_fp_split_to_fxp()) back into one 20-bit value, inverting
+ * hmx_cvt_out_lo()/hmx_cvt_out_hi()'s split.
+ */
+static inline uint32_t hmx_cvt_combine_feedback(uint16_t hi, uint16_t lo)
+{
+    return ((uint32_t)(hi & 0xFF0) << 8) | ((uint32_t)lo & 0xFFF);
+}
+
+/*
+ * Set up the deferred cvt_fxp pipeline aging for a convert that fills
+ * the shared buffer (FP16/BF16 output, aliased in via
+ * hmx_fp_split_to_fxp()). fb_dst==0 starts a new cycle that ages on
+ * commit; a feedback pass (fb_dst!=0) at the same PC in the same
+ * packet suppresses that aging instead of starting a new one --
+ * mirrors hmx_fxp_convert()'s identical inline logic, factored out
+ * here since both the HF and F8 convert dispatch need it.
+ */
+static void hmx_cvt_pipeline_begin(HmxState *hmx, int fb_dst, uint32_t cur_pc)
+{
+    if (fb_dst == 0) {
+        hmx_flush_cvt_fxp(hmx);
+        hmx->cvt_fxp_pending = 1;
+        hmx->cvt_fxp_pending_age = 1;
+        hmx->cvt_fxp_pending_pc = cur_pc;
+    } else if (hmx->cvt_fxp_pending && cur_pc == hmx->cvt_fxp_pending_pc) {
+        hmx->cvt_fxp_pending_age = 0;
+    } else {
+        hmx_flush_cvt_fxp(hmx);
+        hmx->cvt_fxp_pending = 1;
+        hmx->cvt_fxp_pending_age = 0;
+        hmx->cvt_fxp_pending_pc = cur_pc;
+    }
+}
+
+/*
+ * XFP FP convert path (v73 and later, hmx_cfg->hmx_fp_uses_xfp).
+ */
+
+/*
+ * Per-(bias_sel, o) state hoisted out of hmx_fp_convert_xfp()'s per-`s`
+ * loop below -- the acc_bias/scale/out_bias decode depends on bias_reg
+ * alone, with no dependency on the per-spatial-row accumulator or
+ * convert feedback. hmx_fp_convert_xfp() calls hmx_cvt_col_apply()
+ * once per (o, s) with the same bias_reg for all 32 values of s (bias_reg
+ * comes from hmx->bias_raw[bias_sel][o], indexed by o only), so decoding
+ * acc_bias/scale/out_bias from their raw bit patterns is redundantly
+ * repeated up to 32x per o for no reason.
+ *
+ * Split at exactly the acc/cvt_feedback dependency boundary:
+ *
+ *   - acc_bias's decode never depends on acc/cvt_feedback/shape --
+ *     always hoistable.
+ *   - out_bias's pre-feedback-clamp decode never depends on
+ *     acc/shape/negate either -- always hoistable; only the optional
+ *     feedback clamp (rs.fb_dst == FB_OUTBIAS) stays per-s
+ *     (cvt_feedback varies by s).
+ *   - scale's decode XORs in scale_negate = (bias.negate ^ abs_negate)
+ *     << 19, and abs_negate is 0 UNLESS bias.shape == 3 (the "abs"
+ *     shape), in which case it is the per-s acc_normalized.status.
+ *     negative. Hoistable iff bias.shape != 3; when it is 3, scale is
+ *     fully recomputed every s in hmx_cvt_col_apply() below.
+ *   - The bits_frac--/sig>>=1/bits_exp++ postprocessing on scale is left
+ *     per-s uniformly (three cheap ops) rather than special-cased on
+ *     fb_dst, to keep the split simple -- only the decode itself (a real
+ *     hexagon_xfp_from_fp() call) is hoisted.
+ *   - The accumulator shape/clip step is reproduced here via the
+ *     public hexagon_xfp_cmp()/hexagon_xfp_zero() -- always
+ *     acc-dependent (shape 1/2 clip the per-s accumulator), no hoist
+ *     attempted.
+ */
+typedef struct HmxCvtColState {
+    HexagonXfp acc_bias;
+    HexagonXfp out_bias_base;
+    HexagonXfp scale_pre;      /* valid only if scale_ready */
+    uint32_t scale_negate;     /* valid only if scale_ready */
+    int scale_ready;           /* false iff bias.shape == 3 */
+    HexagonXfpBias bias;
+    HexagonXfpUsr usr, usr_internal;
+    HexagonXfpCvtRs rs;
+    uint32_t fp_frac, fp_exp, int_out, frac_out, exp_out;
+} HmxCvtColState;
+
+static void hmx_cvt_col_setup(const HmxConfig *hmx_cfg,
+                               HexagonXfpUsr usr, HexagonXfpBias bias,
+                               HexagonXfpCvtRs rs, uint32_t fp_frac,
+                               uint32_t fp_exp, HmxCvtColState *st)
+{
+    const uint32_t exp_out = hmx_cfg->xfp_cvt_exp;
+    const uint32_t frac_out = hmx_cfg->xfp_cvt_frac;
+    const uint32_t int_out = hmx_cfg->xfp_cvt_int;
+    const uint32_t input_norm = 0;
+
+    st->bias = bias;
+    st->usr = usr;
+    st->usr_internal = usr;
+    st->usr_internal.inf_nan_enable = 1;
+    st->usr_internal.nan_propagate = 1;
+    st->rs = rs;
+    st->fp_frac = fp_frac;
+    st->fp_exp = fp_exp;
+    st->int_out = int_out;
+    st->frac_out = frac_out;
+    st->exp_out = exp_out;
+
+    uint32_t val_ab = ((uint32_t)bias.acc_bias << 5) |
+                       (uint32_t)bias.acc_bias_extra;
+    st->acc_bias = hexagon_xfp_from_fp(hmx_cfg, usr, val_ab, fp_frac + 5,
+                                        fp_exp, int_out,
+                                        hmx_cfg->mx_fp_acc_frac,
+                                        hmx_cfg->mx_fp_acc_exp, input_norm);
+
+    uint32_t val_ob = ((uint32_t)bias.out_bias << 4) |
+                        (uint32_t)bias.out_bias_extra;
+    st->out_bias_base = hexagon_xfp_from_fp(hmx_cfg, usr, val_ob, fp_frac + 4,
+                                             fp_exp, int_out, frac_out,
+                                             exp_out, input_norm);
+
+    st->scale_ready = (bias.shape != 3);
+    if (st->scale_ready) {
+        st->scale_negate = ((uint32_t)bias.negate) << 19;
+        uint32_t val_sc = (((uint32_t)bias.scale << 4) |
+                           (uint32_t)bias.scale_extra) ^ st->scale_negate;
+        st->scale_pre = hexagon_xfp_from_fp(hmx_cfg, usr, val_sc, fp_frac + 4,
+                                            fp_exp, int_out, frac_out + 1,
+                                            exp_out, input_norm);
+    }
+}
+
+static uint32_t hmx_cvt_col_apply(const HmxConfig *hmx_cfg,
+                                   const HmxCvtColState *st,
+                                   HexagonXfp acc, uint32_t cvt_feedback)
+{
+    HexagonXfpBias bias = st->bias;
+    HexagonXfpUsr usr = st->usr;
+    HexagonXfpUsr usr_internal = st->usr_internal;
+    HexagonXfpCvtRs rs = st->rs;
+    uint32_t fp_frac = st->fp_frac, fp_exp = st->fp_exp;
+    uint32_t int_out = st->int_out, frac_out = st->frac_out,
+             exp_out = st->exp_out;
+    const uint32_t input_norm = 0;
+
+    HexagonXfp acc_biased = hexagon_xfp_add(hmx_cfg, usr_internal, acc,
+                                             st->acc_bias);
+    HexagonXfp acc_normalized = hexagon_xfp_cvt_normalize(
+        hmx_cfg, usr_internal, acc_biased, int_out, frac_out, exp_out);
+
+    HexagonXfp scale;
+    uint32_t abs_negate, scale_negate;
+    if (st->scale_ready) {
+        abs_negate = 0;
+        scale_negate = st->scale_negate;
+        scale = st->scale_pre;
+    } else {
+        abs_negate = acc_normalized.status.negative;
+        scale_negate = (bias.negate ^ abs_negate) << 19;
+        uint32_t val_sc = (((uint32_t)bias.scale << 4) |
+                           (uint32_t)bias.scale_extra) ^ scale_negate;
+        scale = hexagon_xfp_from_fp(hmx_cfg, usr, val_sc, fp_frac + 4, fp_exp,
+                                    int_out, frac_out + 1, exp_out,
+                                    input_norm);
+    }
+
+    if (rs.fb_dst == HEXAGON_XFP_FB_SCALE) {
+        uint32_t fb = cvt_feedback ^ scale_negate;
+        HexagonXfp feedback = hexagon_xfp_from_fp(
+            hmx_cfg, usr, fb, fp_frac + 4, fp_exp, int_out, frac_out + 1,
+            exp_out, input_norm);
+        scale = hexagon_xfp_cmp(hmx_cfg, usr, scale, feedback,
+                                 rs.fb_limit ^ (bias.negate ^ abs_negate));
+    }
+
+    scale.bits_frac--;
+    scale.sig >>= 1;
+
+    HexagonXfp acc_shaped = acc_normalized;
+    if (bias.shape == 1 || bias.shape == 2) {
+        HexagonXfp zero;
+        hexagon_xfp_zero(hmx_cfg, &zero);
+        acc_shaped = hexagon_xfp_cmp(hmx_cfg, usr, acc_normalized, zero,
+                                      bias.shape == 1 ? HEXAGON_XFP_MIN
+                                                       : HEXAGON_XFP_MAX);
+    }
+
+    scale.bits_exp++;
+    HexagonXfp acc_scaled = hexagon_xfp_mult(hmx_cfg, usr_internal, acc_shaped,
+                                              scale, scale.bits_exp);
+    acc_scaled.bits_exp = scale.bits_exp;
+
+    HexagonXfp out_bias = st->out_bias_base;
+    if (rs.fb_dst == HEXAGON_XFP_FB_OUTBIAS) {
+        HexagonXfp feedback = hexagon_xfp_from_fp(
+            hmx_cfg, usr, cvt_feedback, fp_frac + 4, fp_exp, int_out, frac_out,
+            exp_out, input_norm);
+        out_bias = hexagon_xfp_cmp(hmx_cfg, usr, out_bias, feedback,
+                                   rs.fb_limit);
+    }
+    out_bias.sig <<= (acc_scaled.bits_frac - out_bias.bits_frac);
+
+    HexagonXfp acc_final = hexagon_xfp_add(hmx_cfg, usr_internal, acc_scaled,
+                                            out_bias);
+
+    return hexagon_xfp_to_fp(hmx_cfg, 0, usr, acc_final,
+                             fp_frac + rs.fp_rnd * 4, fp_exp, rs);
+}
+
+/*
+ * M8_cvt_rs_hf, XFP path, dispatched when hmx_cfg->hmx_fp_uses_xfp (see
+ * HELPER(hmx_cvt_rs)).
+ * Reads the flat XFP accumulator (HmxAccFp.xfp_data, populated by
+ * hmx_matmul_fp_xfp()) rather than the fixed-point `data` field.
+ *
+ * fb_dst/fb_limit implement the relaxed-precision convert feedback: a
+ * first convert at some PC with fb_dst==0 writes its result into
+ * cvt_future_fxp as usual; a second convert at the *same* PC (a
+ * hardware-loop idiom) with fb_dst!=0 recombines those split cells
+ * (hmx_cvt_combine_feedback()) and clamps either the scale or the
+ * out_bias field against the recovered value (fb_limit selects
+ * max-clamp vs min-clamp) before applying it. cvt_future_fxp is a
+ * persistent scratch buffer -- hmx_flush_cvt_fxp() only ever copies
+ * out of it, never clears it -- so the first pass's cells are still
+ * there for the second pass to read even though a packet-boundary
+ * HELPER(hmx_commit_packet) flush runs in between on real compiled
+ * code.
+ */
+static void hmx_fp_convert_xfp(CPUHexagonState *env, HmxState *hmx,
+                            int acc_set,
+                            int relu, int bias_sel, int maxnorm,
+                            int is_bf16_out,
+                            int fb_dst, int fb_limit, int fp_rnd)
+{
+    /* See HmxState.cvt_future_fp. */
+    HmxCvtStateFxp *work = hmx_cpu_version(env) >= HEX_VER_V75
+        ? &env->hmx_state->cvt_future_fp : &env->hmx_state->cvt_future_fxp;
+    HmxAccFp *acc_fp = &hmx->acc[acc_set].fp_primary;
+    HmxCvtStateFp *cvt = &hmx->cvt_fp[0];
+    const HmxConfig *hmx_cfg = hmx_cfg_from_env(env);
+
+    /*
+     * Final-output USR (the convert internally overrides inf/nan for the
+     * bias/scale/add arithmetic; hmx_cvt_col_setup/apply() handle that).
+     */
+    HexagonXfpUsr usr = {
+        .inf_nan_enable = GET_USR_FIELD(USR_FPCOPROC_INFNAN),
+        .nan_propagate = GET_USR_FIELD(USR_FPCOPROC_NANPROP),
+    };
+
+    /*
+     * rs.relu is the instruction's bit, which is clear to clip negative
+     * results, whereas `relu` here is set to clip them.  The other fields
+     * are passed on as they are.
+     */
+    HexagonXfpCvtRs rs = {
+        .relu = !relu,
+        .fp_rnd = fp_rnd,
+        .fp_maxnorm = maxnorm,
+        .fb_dst = fb_dst,
+        .fb_limit = fb_limit,
+        .is_bf16 = is_bf16_out,
+    };
+
+    /* Mirrors hmx_cvt_col_setup()'s mantissa_bits/exp_bits mapping. */
+    const uint32_t fp_frac = is_bf16_out ? 7 : 10;
+    const uint32_t fp_exp = is_bf16_out ? 8 : 5;
+
+    for (int o = 0; o < (int)hmx_cfg->mx_fp_cols; o++) {
+        uint64_t raw = hmx->bias_raw[bias_sel][o];
+
+        HexagonXfpBias bias = {
+            .scale = raw & 0xFFFF,
+            .out_bias = (raw >> 16) & 0xFFFF,
+            .scale_extra = (raw >> 32) & 0xF,
+            .out_bias_extra = (raw >> 36) & 0xF,
+            .shape = (raw >> 40) & 0x3,
+            .negate = (raw >> 42) & 0x1,
+            .acc_bias_extra = (raw >> 43) & 0x1F,
+            .acc_bias = (raw >> 48) & 0xFFFF,
+        };
+
+        HmxCvtColState cvt_st;
+        hmx_cvt_col_setup(hmx_cfg, usr, bias, rs, fp_frac, fp_exp,
+                          &cvt_st);
+
+        for (int s = 0; s < HMX_SPATIAL_DIM_FP; s++) {
+            /*
+             * acc->xfp_data is flat-typed (HmxXfp) for the MAC path's
+             * benefit; widen it to HexagonXfp here, once per cell.
+             */
+            HexagonXfp acc = hmx_xfp_to_xfp(acc_fp->xfp_data[s][o],
+                                             8, 22, 9);
+
+            /*
+             * Recombine the 20-bit convert feedback from the split low/high
+             * cells written by a previous convert pass (reference
+             * convert feedback combine).
+             */
+            uint32_t cvt_feedback = 0;
+            if (fb_dst != 0) {
+                uint16_t lo = work->data[s * 2][o];
+                uint16_t hi = work->data[s * 2 + 1][o];
+                cvt_feedback = hmx_cvt_combine_feedback(hi, lo);
+            }
+
+            uint32_t result = hmx_cvt_col_apply(hmx_cfg, &cvt_st, acc,
+                                                cvt_feedback);
+
+            /* Top 16-bit FP value for the legacy HF store path. */
+            uint16_t fp = (uint16_t)((result >> 4) & 0xFFFF);
+            fp = is_bf16_out
+                ? hmx_bf16_fixup(fp, usr.inf_nan_enable,
+                                 usr.nan_propagate, maxnorm)
+                : hmx_fp16_fixup(fp, usr.inf_nan_enable,
+                                 usr.nan_propagate, maxnorm);
+            cvt->data[s][o] = fp;
+            hmx_fp_split_to_fxp(work, s, o, result);
+        }
+    }
+    if (work != &hmx->cvt_future_fxp) {
+        hmx->cvt_future_fxp = *work;
     }
 }
 
@@ -2410,11 +2851,40 @@ static void hmx_fxp_convert_2x2(const HmxConfig *hmx_cfg, HmxState *hmx,
 }
 
 /*
+ * An FP convert without HMX floating point: it delivers zeros.  The converts
+ * are the only way to see the FP accumulators, so nothing else about the FP
+ * instructions needs to change.
+ */
+static void hmx_fp_convert_none(HmxState *hmx)
+{
+    memset(&hmx->cvt_fp[0], 0, sizeof(hmx->cvt_fp[0]));
+    memset(&hmx->cvt_future_fxp, 0, sizeof(hmx->cvt_future_fxp));
+    memset(&hmx->cvt_future_fp, 0, sizeof(hmx->cvt_future_fp));
+}
+
+/* Convert the FP accumulator to FP16/BF16 in cvt_future_fxp. */
+static void hmx_fp_convert_hf(CPUHexagonState *env, HmxState *hmx,
+                              int relu, int bias_sel, int maxnorm,
+                              int is_bf16_out, int fb_dst, int fb_limit,
+                              int fp_rnd)
+{
+    if (!hmx_cfg_from_env(env)->hmx_fp_en) {
+        hmx_fp_convert_none(hmx);
+    } else if (hmx_cfg_from_env(env)->hmx_fp_uses_xfp) {
+        hmx_fp_convert_xfp(env, hmx, hmx->current_fp_acc_set, relu, bias_sel,
+                           maxnorm, is_bf16_out, fb_dst, fb_limit, fp_rnd);
+    }
+}
+
+/*
  * M8_cvt_rs_{ub,uh_2x1}[_sc0,_sc1] and uh_2x2 - trigger the deferred FXP
  * convert (acc -> cvt_future_fxp, see hmx_fxp_convert()/
  * hmx_fxp_convert_2x1()/hmx_fxp_convert_2x2()).  The converted data isn't
  * read back through a GPR, it's read back from memory by a later
  * gen_hmx_cvt_store() (M8_mxmem/M8_mxmem_deep/M8_mxmem_2x2).
+ *
+ * HF triggers the FP convert (see hmx_fp_convert_xfp(); cvt_rs does not
+ * exist before v73).
  */
 void HELPER(hmx_cvt_rs)(CPUHexagonState *env, uint32_t rs, uint32_t type)
 {
@@ -2471,6 +2941,29 @@ void HELPER(hmx_cvt_rs)(CPUHexagonState *env, uint32_t rs, uint32_t type)
         if (acc_clear) {
             hmx->cvt_acc_clear_pending = HMX_ACC_CLEAR_FXP;
             hmx->cvt_acc_clear_set = hmx->current_acc_set;
+        }
+        return;
+    }
+    case HMX_CVT_RS_HF:
+    {
+        /*
+         * Rs[6]: maxnorm, see hmx_fp16_fixup()/hmx_bf16_fixup(). Rs[7]:
+         * is_bf16_out (BF16 output instead of FP16), gated the same
+         * way as the matmul's BF16 select. Rs[8]: fp_rnd, the XFP
+         * convert's output rounding bit (only meaningful on the XFP
+         * path -- see hmx_fp_convert_xfp()'s doc comment). fb_dst/
+         * fb_limit: relaxed-precision convert feedback, see
+         * hmx_fp_convert_xfp()'s doc comment.
+         */
+        int maxnorm = (rs >> 6) & 1;
+        int is_bf16_out = ((rs >> HMX_CVT_RS_BF16_BIT) & 1) &&
+            hmx_cfg->hmx_bf16_en;
+        hmx_cvt_pipeline_begin(hmx, fb_dst, cur_pc);
+        hmx_fp_convert_hf(env, hmx, relu, bias_sel, maxnorm, is_bf16_out,
+                          fb_dst, fb_limit, /* fp_rnd */ (rs >> 8) & 1);
+        if (acc_clear) {
+            hmx->cvt_acc_clear_pending = HMX_ACC_CLEAR_FP;
+            hmx->cvt_acc_clear_set = hmx->current_fp_acc_set;
         }
         return;
     }

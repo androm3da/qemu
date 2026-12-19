@@ -37,6 +37,9 @@ void hmx_init_config(HexagonCPU *cpu)
     hmx_cfg->mx_fp_acc_norm         = 3;
     hmx_cfg->mx_fp_sum_lanes        = ver >= HEX_VER_V75 ? 8 : 4;
     hmx_cfg->mx_fp_lza_msb          = ver >= HEX_VER_V75 ? 30 : 29;
+    hmx_cfg->xfp_cvt_int            = 3;
+    hmx_cfg->xfp_cvt_frac           = 13;
+    hmx_cfg->xfp_cvt_exp            = 8;
     hmx_cfg->xfp_inexact_enable     = 1;
     /* From v73 on, the bit-exact XFP MAC/convert path. */
     hmx_cfg->hmx_fp_uses_xfp        = ver >= HEX_VER_V73;
@@ -80,6 +83,7 @@ void hmx_init_config(HexagonCPU *cpu)
     g_assert(hmx_cfg->mx_cols != 0 && hmx_cfg->mx_cols <= HMX_OUTPUT_CHANNELS);
     g_assert(hmx_cfg->mx_fp_cols != 0 &&
              hmx_cfg->mx_fp_cols <= HMX_OUTPUT_CHANNELS);
+    hmx_cfg->hmx_fp_en = cpu->cfg.hmx_fp;
     hmx_cfg->hmx_bf16_en = bf16;
     hmx_cfg->hmx_bth = cpu->cfg.hmx_bth;
     g_assert(!bf16 || hmx_cfg->mx_fp_acc_exp >= HMX_BF16_MIN_ACC_EXP);

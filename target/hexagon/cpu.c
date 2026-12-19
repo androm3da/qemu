@@ -90,6 +90,7 @@ static const Property hexagon_cpu_properties[] = {
                          0, qdev_prop_uint32, target_ulong),
     DEFINE_PROP_BOOL("short-circuit", HexagonCPU, cfg.short_circuit, true),
     DEFINE_PROP_BOOL("ieee-fp", HexagonCPU, cfg.ieee_fp_extension, true),
+    DEFINE_PROP_BOOL("hmx-fp", HexagonCPU, cfg.hmx_fp, true),
     DEFINE_PROP_UINT32("hmx-fp-rate", HexagonCPU, cfg.hmx_fp_rate, 0),
     DEFINE_PROP_UINT32("hmx-fp-acc-norm", HexagonCPU, cfg.hmx_fp_acc_norm, 0),
     DEFINE_PROP_UINT32("hmx-fp-acc-int", HexagonCPU, cfg.hmx_fp_acc_int, 0),
@@ -477,6 +478,7 @@ static void hexagon_restore_state_to_opc(CPUState *cs,
     cpu_env(cs)->gpr[HEX_REG_PC] = data[0];
 }
 
+
 #ifndef CONFIG_USER_ONLY
 void hexagon_cpu_soft_reset(CPUHexagonState *env)
 {
@@ -834,6 +836,7 @@ static bool hexagon_cpu_translate_for_debug(CPUState *cs, vaddr addr,
 
     return false;
 }
+
 
 #define INVALID_BADVA 0xbadabada
 

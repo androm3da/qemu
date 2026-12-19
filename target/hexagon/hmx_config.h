@@ -45,7 +45,12 @@ typedef struct HmxConfig {
     uint32_t mx_fp_acc_norm;
     uint32_t mx_fp_sum_lanes;
     uint32_t mx_fp_lza_msb;
+    uint32_t xfp_cvt_int;
+    uint32_t xfp_cvt_frac;
+    uint32_t xfp_cvt_exp;
     uint32_t xfp_inexact_enable;
+    /* Without floating point, the FP converts deliver zeros. */
+    bool hmx_fp_en;
     /* Without BF16, the bits of Rs that select it are ignored. */
     bool hmx_bf16_en;
     /* The low nibble of a weight is signed, the high one takes the carry */

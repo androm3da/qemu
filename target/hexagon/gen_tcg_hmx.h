@@ -339,6 +339,43 @@
                                       1, 1)))
 
 /*
+ * M8_mxcvt{l,r}_sat[_pos]_hf[_r] - legacy FP16 convert-and-store,
+ * mxmem(Rs,Rt):{before,after}[:retain][:pos].hf=acc.
+ */
+#define fGEN_TCG_M8_mxcvtl_sat_hf(SHORTCODE) \
+    gen_helper_hmx_cvt_transfer(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_PACK_CVT(HMX_CVT_LEFT, HMX_CVT_FMT_HF, \
+                                      0, 0)))
+#define fGEN_TCG_M8_mxcvtl_sat_hf_r(SHORTCODE) \
+    gen_helper_hmx_cvt_transfer(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_PACK_CVT(HMX_CVT_LEFT, HMX_CVT_FMT_HF, \
+                                      0, 1)))
+#define fGEN_TCG_M8_mxcvtl_sat_pos_hf(SHORTCODE) \
+    gen_helper_hmx_cvt_transfer(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_PACK_CVT(HMX_CVT_LEFT, HMX_CVT_FMT_HF, \
+                                      1, 0)))
+#define fGEN_TCG_M8_mxcvtl_sat_pos_hf_r(SHORTCODE) \
+    gen_helper_hmx_cvt_transfer(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_PACK_CVT(HMX_CVT_LEFT, HMX_CVT_FMT_HF, \
+                                      1, 1)))
+#define fGEN_TCG_M8_mxcvtr_sat_hf(SHORTCODE) \
+    gen_helper_hmx_cvt_transfer(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_PACK_CVT(HMX_CVT_RIGHT, HMX_CVT_FMT_HF, \
+                                      0, 0)))
+#define fGEN_TCG_M8_mxcvtr_sat_hf_r(SHORTCODE) \
+    gen_helper_hmx_cvt_transfer(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_PACK_CVT(HMX_CVT_RIGHT, HMX_CVT_FMT_HF, \
+                                      0, 1)))
+#define fGEN_TCG_M8_mxcvtr_sat_pos_hf(SHORTCODE) \
+    gen_helper_hmx_cvt_transfer(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_PACK_CVT(HMX_CVT_RIGHT, HMX_CVT_FMT_HF, \
+                                      1, 0)))
+#define fGEN_TCG_M8_mxcvtr_sat_pos_hf_r(SHORTCODE) \
+    gen_helper_hmx_cvt_transfer(tcg_env, RsV, RtV, \
+        tcg_constant_i32(HMX_PACK_CVT(HMX_CVT_RIGHT, HMX_CVT_FMT_HF, \
+                                      1, 1)))
+
+/*
  * M8_cvt_rs_{ub,ub_sc0,ub_sc1} - trigger the deferred FXP convert.
  * Rs32 carries the convert controls and is only read.
  */
@@ -457,6 +494,16 @@
 #define fGEN_TCG_M8_cvt_rs_uh_2x2(SHORTCODE) \
     gen_helper_hmx_cvt_rs(tcg_env, RsV, \
         tcg_constant_i32(HMX_CVT_RS_UH_2X2))
+
+/*
+ * M8_cvt_rs_hf - trigger the FP convert (see hmx_fp_convert_xfp()),
+ * same shape as M8_cvt_rs_ub above.
+ * M8_mxmem (already overridden below) serves as its store instruction
+ * unchanged.
+ */
+#define fGEN_TCG_M8_cvt_rs_hf(SHORTCODE) \
+    gen_helper_hmx_cvt_rs(tcg_env, RsV, \
+        tcg_constant_i32(HMX_CVT_RS_HF))
 
 /* The 2x2 store writes one output channel per pair. */
 #define fGEN_TCG_M8_mxmem_2x2(SHORTCODE) \
