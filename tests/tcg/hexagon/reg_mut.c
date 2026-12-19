@@ -18,6 +18,7 @@
 
 #include <stdio.h>
 #include <stdint.h>
+#include <sys/auxv.h>
 
 static int err;
 
@@ -29,6 +30,18 @@ static int err;
                  : "=r"(output) \
                  : "r"(input) \
                  : );
+
+/* Restore ABI registers before returning to compiler-generated code. */
+#define WRITE_REG_RESTORE(output, reg_name, input) \
+    do { \
+        __typeof__(output) saved; \
+        asm volatile("%[saved] = " reg_name "\n\t" \
+                     reg_name " = %[value]\n\t" \
+                     "%[result] = " reg_name "\n\t" \
+                     reg_name " = %[saved]" \
+                     : [saved] "=&r"(saved), [result] "=r"(output) \
+                     : [value] "r"(input)); \
+    } while (0)
 
 #define WRITE_REG_ENCODED(output, reg_name, input, encoding) \
     asm volatile("r0 = %1\n\t" \
@@ -62,12 +75,20 @@ static int err;
 
 static inline void write_control_registers(void)
 {
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    uint32_t usr_mask = 0x3ecfff3f;
     uint32_t result = 0;
 
-    WRITE_REG_NOCLOBBER(result, "usr", 0xffffffff);
-    check32(result, 0x3ecfff3f);
+    if (HWCAP_HEXAGON_HAS_ISA(hwcap, HWCAP_HEXAGON_ISA_V73)) {
+        usr_mask |= 3u << 20; /* FPCOPROC_INFNAN and FPCOPROC_NANPROP */
+    }
+    if (HWCAP_HEXAGON_HAS_ISA(hwcap, HWCAP_HEXAGON_ISA_V79)) {
+        usr_mask |= 1u << 24; /* FPSAT */
+    }
+    WRITE_REG_RESTORE(result, "usr", 0xffffffff);
+    check32(result, usr_mask);
 
-    WRITE_REG_NOCLOBBER(result, "gp", 0xffffffff);
+    WRITE_REG_RESTORE(result, "gp", 0xffffffff);
     check32(result, 0xffffffc0);
 
     WRITE_REG_NOCLOBBER(result, "upcyclelo", 0xffffffff);
@@ -100,7 +121,7 @@ static inline void write_control_register_pairs(void)
 {
     uint64_t result = 0;
 
-    WRITE_REG_NOCLOBBER(result, "c11:10", 0xffffffffffffffff);
+    WRITE_REG_RESTORE(result, "c11:10", 0xffffffffffffffff);
     check64(result, 0xffffffc0ffffffff);
 
     WRITE_REG_NOCLOBBER(result, "c15:14", 0xffffffffffffffff);
