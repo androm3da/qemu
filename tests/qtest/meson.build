@@ -334,7 +334,8 @@ qtests_riscv64 = ['riscv-csr-test'] + \
    ['milkv-duo-test']
 
 qtests_hexagon = ['boot-serial-test', 'hexagon-config-test',
-                  'hexagon-hmx-vtcm-test', 'l2vic-test',
+                  'hexagon-hmx-props-test', 'hexagon-hmx-vtcm-test',
+                  'l2vic-test',
                   'qcom-dsp-test',
                   'qct-qtimer-test']
 
