@@ -3088,8 +3088,9 @@ void tcg_gen_vec_shl16i_i32(TCGv_i32 d, TCGv_i32 a, int32_t c)
     tcg_gen_andi_i32(d, d, mask);
 }
 
-void tcg_gen_gvec_shli(unsigned vece, uint32_t dofs, uint32_t aofs,
-                       int64_t shift, uint32_t oprsz, uint32_t maxsz)
+void tcg_gen_gvec_shli_var(unsigned vece, TCGv_ptr dbase, uint32_t dofs,
+                           TCGv_ptr abase, uint32_t aofs,
+                           int64_t shift, uint32_t oprsz, uint32_t maxsz)
 {
     static const TCGOpcode vecop_list[] = { INDEX_op_shli_vec, 0 };
     static const GVecGen2i g[4] = {
@@ -3119,10 +3120,18 @@ void tcg_gen_gvec_shli(unsigned vece, uint32_t dofs, uint32_t aofs,
     tcg_debug_assert(vece <= MO_64);
     tcg_debug_assert(shift >= 0 && shift < (8 << vece));
     if (shift == 0) {
-        tcg_gen_gvec_mov(vece, dofs, aofs, oprsz, maxsz);
+        tcg_gen_gvec_mov_var(vece, dbase, dofs, abase, aofs, oprsz, maxsz);
     } else {
-        tcg_gen_gvec_2i(dofs, aofs, oprsz, maxsz, shift, &g[vece]);
+        tcg_gen_gvec_2i_var(dbase, dofs, abase, aofs, oprsz, maxsz,
+                            shift, &g[vece]);
     }
+}
+
+void tcg_gen_gvec_shli(unsigned vece, uint32_t dofs, uint32_t aofs,
+                       int64_t shift, uint32_t oprsz, uint32_t maxsz)
+{
+    tcg_gen_gvec_shli_var(vece, tcg_env, dofs, tcg_env, aofs,
+                          shift, oprsz, maxsz);
 }
 
 void tcg_gen_vec_shr8i_i64(TCGv_i64 d, TCGv_i64 a, int64_t c)
